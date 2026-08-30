@@ -5,6 +5,8 @@ OpenStreetMap, Root, and LSPosed.
 
 [简体中文说明](README.zh-CN.md)
 
+Licensed under [GPL-3.0-only](LICENSE).
+
 > **Testing-only notice.** This project is for lawful, authorized device and application testing only.
 > Do not use it to bypass access controls, misrepresent real-world activity, evade platform rules,
 > or affect third-party services. You are solely responsible for complying with applicable law,
