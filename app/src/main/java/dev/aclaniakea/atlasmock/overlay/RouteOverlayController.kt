@@ -1,6 +1,7 @@
 package dev.aclaniakea.atlasmock.overlay
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Canvas
@@ -9,7 +10,6 @@ import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
-import android.os.Build
 import android.provider.Settings
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
@@ -19,7 +19,9 @@ import android.view.WindowManager
 import android.widget.LinearLayout
 import android.widget.ImageButton
 import android.widget.TextView
+import androidx.compose.ui.graphics.toArgb
 import dev.aclaniakea.atlasmock.R
+import dev.aclaniakea.atlasmock.ui.atlasColorScheme
 import dev.aclaniakea.atlasmock.util.AppLanguageResolver
 import kotlin.math.hypot
 
@@ -49,6 +51,11 @@ class RouteOverlayController(
     private var currentState = State.READY
     private var locked = preferences.getBoolean("locked", false)
     private var palette = OverlayPalette.resolve(context)
+    private val themeUpdates = mutableListOf<() -> Unit>()
+    private val themePreferences = context.getSharedPreferences("atlas_mock_preferences", Context.MODE_PRIVATE)
+    private val themeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
+        if (key == "theme_mode" || key == "monet_enabled") root?.post { refreshTheme() }
+    }
     private val density get() = context.resources.displayMetrics.density
 
     private fun dp(value: Int) = (value * density).toInt()
@@ -57,6 +64,7 @@ class RouteOverlayController(
     fun show(): Boolean {
         if (root != null) return true
         if (!Settings.canDrawOverlays(context)) return false
+        themeUpdates.clear()
         palette = OverlayPalette.resolve(context)
         val panel = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -65,9 +73,13 @@ class RouteOverlayController(
             elevation = dp(12).toFloat()
             clipToOutline = true
             background = GradientDrawable().apply {
-                setColor(palette.surface.withAlpha(205))
-                cornerRadius = dp(22).toFloat()
-                setStroke(dp(1), palette.outline.withAlpha(70))
+                setColor(palette.surface)
+                cornerRadius = dp(28).toFloat()
+                setStroke(dp(1), palette.outline)
+                themeUpdates.add {
+                    setColor(palette.surface)
+                    setStroke(dp(1), palette.outline)
+                }
             }
         }
         val lockIcon = iconButton(
@@ -99,6 +111,7 @@ class RouteOverlayController(
         panel.addView(
             JoystickView(context).apply {
                 setPalette(palette)
+                themeUpdates.add { setPalette(palette) }
                 onVector = callbacks::onJoystick
             },
             LinearLayout.LayoutParams(dp(108), dp(108)),
@@ -106,15 +119,15 @@ class RouteOverlayController(
         panel.addView(LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER
-            val armButton = actionChip(t("预备", "Prepare"), palette.onSurface.withAlpha(30), palette.onSurface, callbacks::onPrepare)
+            val armButton = actionChip(t("预备", "Prepare"), { it.secondaryContainer to it.onSecondaryContainer }, callbacks::onPrepare)
             prepareButton = armButton
             addActionChip(armButton)
-            val toggleButton = actionChip(t("开始", "Start"), palette.primary, palette.onPrimary) {
+            val toggleButton = actionChip(t("开始", "Start"), { it.primary to it.onPrimary }) {
                 if (currentState == State.RUNNING) callbacks.onPause() else callbacks.onResume()
             }
             playPauseButton = toggleButton
             addActionChip(toggleButton)
-            addActionChip(actionChip(t("结束", "End"), palette.error.withAlpha(35), palette.error, callbacks::onStop))
+            addActionChip(actionChip(t("结束", "End"), { it.errorContainer to it.onErrorContainer }, callbacks::onStop))
         })
 
         val params = WindowManager.LayoutParams(
@@ -132,6 +145,7 @@ class RouteOverlayController(
         return runCatching {
             windowManager.addView(panel, params)
             root = panel
+            themePreferences.registerOnSharedPreferenceChangeListener(themeListener)
             layoutParams = params
             panel.post { keepInsideScreen(panel, params) }
             true
@@ -165,7 +179,15 @@ class RouteOverlayController(
         }
     }
 
+    fun refreshTheme() {
+        palette = OverlayPalette.resolve(context)
+        themeUpdates.forEach { it() }
+        setState(currentState)
+    }
+
     fun dismiss() {
+        themePreferences.unregisterOnSharedPreferenceChangeListener(themeListener)
+        themeUpdates.clear()
         callbacks.onJoystick(0f, 0f)
         root?.let { view -> runCatching { windowManager.removeView(view) } }
         root = null
@@ -177,23 +199,29 @@ class RouteOverlayController(
 
     private fun actionChip(
         label: String,
-        containerColor: Int,
-        contentColor: Int,
+        colors: (OverlayPalette) -> Pair<Int, Int>,
         action: () -> Unit,
     ) = TextView(context).apply {
         text = label
         textSize = 12f
-        setTextColor(contentColor)
         gravity = Gravity.CENTER
         includeFontPadding = false
         isClickable = true
         isFocusable = true
         setPadding(dp(4), 0, dp(4), 0)
         val shape = GradientDrawable().apply {
-            setColor(containerColor)
             cornerRadius = dp(24).toFloat()
         }
-        background = RippleDrawable(ColorStateList.valueOf(contentColor.withAlpha(45)), shape, null)
+        val ripple = RippleDrawable(ColorStateList.valueOf(palette.onSurface.withAlpha(45)), shape, null)
+        background = ripple
+        val update: () -> Unit = {
+            val (container, content) = colors(palette)
+            shape.setColor(container)
+            setTextColor(content)
+            ripple.setColor(ColorStateList.valueOf(content.withAlpha(45)))
+        }
+        themeUpdates.add(update)
+        update()
         setOnClickListener {
             performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             action()
@@ -209,7 +237,12 @@ class RouteOverlayController(
             shape = GradientDrawable.OVAL
             setColor(Color.TRANSPARENT)
         }
-        background = RippleDrawable(ColorStateList.valueOf(palette.onSurface.withAlpha(35)), shape, null)
+        val ripple = RippleDrawable(ColorStateList.valueOf(palette.onSurface.withAlpha(35)), shape, null)
+        background = ripple
+        themeUpdates.add {
+            imageTintList = ColorStateList.valueOf(palette.onSurface)
+            ripple.setColor(ColorStateList.valueOf(palette.onSurface.withAlpha(35)))
+        }
         setOnClickListener {
             performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
             action()
@@ -269,30 +302,28 @@ class RouteOverlayController(
 
 private class JoystickView(context: Context) : View(context) {
     var onVector: (Float, Float) -> Unit = { _, _ -> }
-    private val basePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(34, 255, 255, 255) }
+    private val basePaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.argb(70, 255, 255, 255)
         style = Paint.Style.STROKE
         strokeWidth = context.resources.displayMetrics.density
     }
-    private val centerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.argb(38, 79, 218, 213) }
-    private val knobPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.rgb(79, 218, 213)
-        setShadowLayer(10f * context.resources.displayMetrics.density, 0f, 3f, Color.argb(100, 0, 0, 0))
-    }
+    private val centerPaint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val knobPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private var knobX = 0f
     private var knobY = 0f
 
     init {
+        setPalette(OverlayPalette.resolve(context))
         setLayerType(LAYER_TYPE_SOFTWARE, null)
         contentDescription = AppLanguageResolver.text(context, "路线方向摇杆", "Route direction joystick")
     }
 
     fun setPalette(palette: OverlayPalette) {
-        basePaint.color = palette.onSurface.withAlpha(30)
-        ringPaint.color = palette.outline.withAlpha(85)
-        centerPaint.color = palette.primary.withAlpha(42)
+        basePaint.color = palette.secondaryContainer
+        ringPaint.color = palette.outline
+        centerPaint.color = palette.primaryContainer
         knobPaint.color = palette.primary
+        knobPaint.setShadowLayer(10f * context.resources.displayMetrics.density, 0f, 3f, palette.scrim.withAlpha(100))
         invalidate()
     }
 
@@ -349,7 +380,12 @@ private data class OverlayPalette(
     val onSurface: Int,
     val primary: Int,
     val onPrimary: Int,
-    val error: Int,
+    val primaryContainer: Int,
+    val secondaryContainer: Int,
+    val onSecondaryContainer: Int,
+    val errorContainer: Int,
+    val onErrorContainer: Int,
+    val scrim: Int,
     val outline: Int,
     val paused: Int,
 ) {
@@ -364,39 +400,21 @@ private data class OverlayPalette(
                 "DARK" -> true
                 else -> systemDark
             }
-            val monet = preferences.getBoolean("monet_enabled", true) && Build.VERSION.SDK_INT >= 31
-            if (monet) {
-                return OverlayPalette(
-                    surface = context.getColor(if (dark) android.R.color.system_neutral1_900 else android.R.color.system_neutral1_50),
-                    onSurface = context.getColor(if (dark) android.R.color.system_neutral1_50 else android.R.color.system_neutral1_900),
-                    primary = context.getColor(if (dark) android.R.color.system_accent1_200 else android.R.color.system_accent1_600),
-                    onPrimary = context.getColor(if (dark) android.R.color.system_accent1_800 else android.R.color.system_accent1_10),
-                    error = if (dark) Color.rgb(255, 180, 171) else Color.rgb(186, 26, 26),
-                    outline = context.getColor(if (dark) android.R.color.system_neutral2_400 else android.R.color.system_neutral2_600),
-                    paused = context.getColor(if (dark) android.R.color.system_accent2_200 else android.R.color.system_accent2_700),
-                )
-            }
-            return if (dark) {
-                OverlayPalette(
-                    surface = Color.rgb(25, 28, 28),
-                    onSurface = Color.rgb(224, 227, 226),
-                    primary = Color.rgb(79, 218, 213),
-                    onPrimary = Color.rgb(0, 55, 53),
-                    error = Color.rgb(255, 180, 171),
-                    outline = Color.rgb(137, 147, 146),
-                    paused = Color.rgb(177, 204, 202),
-                )
-            } else {
-                OverlayPalette(
-                    surface = Color.rgb(250, 253, 252),
-                    onSurface = Color.rgb(25, 28, 28),
-                    primary = Color.rgb(0, 106, 103),
-                    onPrimary = Color.WHITE,
-                    error = Color.rgb(186, 26, 26),
-                    outline = Color.rgb(111, 121, 120),
-                    paused = Color.rgb(74, 99, 97),
-                )
-            }
+            val colors = atlasColorScheme(context, preferences.getBoolean("monet_enabled", true), dark)
+            return OverlayPalette(
+                surface = colors.surfaceContainerHigh.toArgb(),
+                onSurface = colors.onSurface.toArgb(),
+                primary = colors.primary.toArgb(),
+                onPrimary = colors.onPrimary.toArgb(),
+                primaryContainer = colors.primaryContainer.toArgb(),
+                secondaryContainer = colors.secondaryContainer.toArgb(),
+                onSecondaryContainer = colors.onSecondaryContainer.toArgb(),
+                errorContainer = colors.errorContainer.toArgb(),
+                onErrorContainer = colors.onErrorContainer.toArgb(),
+                scrim = colors.scrim.toArgb(),
+                outline = colors.outlineVariant.toArgb(),
+                paused = colors.onSurfaceVariant.toArgb(),
+            )
         }
     }
 }

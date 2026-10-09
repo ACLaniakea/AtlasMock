@@ -20,7 +20,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Delete
@@ -33,19 +32,16 @@ import androidx.compose.material.icons.outlined.Search
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
-import androidx.compose.material3.ListItem
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
+import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -56,6 +52,8 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -134,16 +132,34 @@ fun AtlasApp(viewModel: AtlasViewModel) {
         )
         AtlasTheme(monetEnabled = state.monetEnabled, themeMode = state.themeMode) {
             Scaffold(
-            topBar = { TopAppBar(title = { Text("Atlas Mock") }, actions = { StatusBadge(state) }) },
+            containerColor = MaterialTheme.colorScheme.surface,
+            contentColor = MaterialTheme.colorScheme.onSurface,
+            topBar = {
+                TopAppBar(
+                    title = { Text("Atlas Mock") },
+                    actions = { StatusBadge(state) },
+                    colors = TopAppBarDefaults.topAppBarColors(
+                        containerColor = MaterialTheme.colorScheme.surface,
+                        scrolledContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                    ),
+                )
+            },
             snackbarHost = { SnackbarHost(snackbar) },
             bottomBar = {
-                NavigationBar {
+                NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainer) {
                     destinations.forEachIndexed { index, item ->
                         NavigationBarItem(
                             selected = destination == index,
                             onClick = { destination = index },
                             icon = { Icon(item.icon, null) },
                             label = { Text(item.label) },
+                            colors = NavigationBarItemDefaults.colors(
+                                selectedIconColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                                selectedTextColor = MaterialTheme.colorScheme.onSurface,
+                                indicatorColor = MaterialTheme.colorScheme.secondaryContainer,
+                                unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                            ),
                         )
                     }
                 }
@@ -161,13 +177,19 @@ fun AtlasApp(viewModel: AtlasViewModel) {
 
 @Composable
 private fun StatusBadge(state: AtlasUiState) {
-    val (text, color) = when {
-        state.rootAvailable == null -> tr("检测中", "Checking") to MaterialTheme.colorScheme.surfaceVariant
-        state.rootAvailable == false -> tr("无 Root", "No root") to MaterialTheme.colorScheme.errorContainer
-        state.mode != SimulationMode.STOPPED -> tr("运行中", "Running") to MaterialTheme.colorScheme.primaryContainer
-        else -> tr("已就绪", "Ready") to MaterialTheme.colorScheme.secondaryContainer
+    val colors = MaterialTheme.colorScheme
+    val (text, container, content) = when {
+        state.rootAvailable == null -> Triple(tr("检测中", "Checking"), colors.surfaceContainerHigh, colors.onSurfaceVariant)
+        state.rootAvailable == false -> Triple(tr("无 Root", "No root"), colors.errorContainer, colors.onErrorContainer)
+        state.mode != SimulationMode.STOPPED -> Triple(tr("运行中", "Running"), colors.primaryContainer, colors.onPrimaryContainer)
+        else -> Triple(tr("已就绪", "Ready"), colors.secondaryContainer, colors.onSecondaryContainer)
     }
-    Card(colors = CardDefaults.cardColors(containerColor = color), modifier = Modifier.padding(end = 12.dp)) {
+    Surface(
+        color = container,
+        contentColor = content,
+        shape = MaterialTheme.shapes.large,
+        modifier = Modifier.padding(end = 12.dp),
+    ) {
         Text(text, Modifier.padding(horizontal = 10.dp, vertical = 6.dp), style = MaterialTheme.typography.labelMedium)
     }
 }
@@ -199,17 +221,17 @@ private fun LocationPage(state: AtlasUiState, viewModel: AtlasViewModel, modifie
         }
         if (state.searchResults.isNotEmpty()) {
             items(state.searchResults) { point ->
-                ListItem(
+                AtlasListItem(
                     headlineContent = { Text(point.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     supportingContent = { Text(point.address, maxLines = 2) },
                     leadingContent = { Icon(Icons.Outlined.Place, null) },
                     modifier = Modifier.fillMaxWidth().clickable { viewModel.select(point) },
                 )
-                HorizontalDivider()
+
             }
         }
         item {
-            Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp)) {
+            AtlasCard(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large) {
                 AtlasMap(
                     selected = state.selectedPoint,
                     route = emptyList(),
@@ -245,7 +267,7 @@ private fun LocationPage(state: AtlasUiState, viewModel: AtlasViewModel, modifie
             item { Text(tr("暂无已保存位置", "No saved locations"), color = MaterialTheme.colorScheme.onSurfaceVariant) }
         } else {
             items(state.history.take(8), key = { "${it.latitude},${it.longitude}" }) { point ->
-                ListItem(
+                AtlasListItem(
                     headlineContent = { Text(point.name) },
                     supportingContent = { Text("%.6f, %.6f".format(point.latitude, point.longitude)) },
                     leadingContent = { Icon(Icons.Outlined.History, null) },
@@ -261,7 +283,7 @@ private fun LocationPage(state: AtlasUiState, viewModel: AtlasViewModel, modifie
                     },
                     modifier = Modifier.fillMaxWidth().clickable { viewModel.select(point) },
                 )
-                HorizontalDivider()
+
             }
         }
     }
@@ -319,18 +341,18 @@ private fun RoutePage(state: AtlasUiState, viewModel: AtlasViewModel, modifier: 
         }
         if (state.searchResults.isNotEmpty()) {
             items(state.searchResults) { point ->
-                ListItem(
+                AtlasListItem(
                     headlineContent = { Text(point.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     supportingContent = { Text(point.address, maxLines = 2) },
                     leadingContent = { Icon(Icons.Outlined.Place, null) },
                     modifier = Modifier.fillMaxWidth().clickable { viewModel.addRoutePoint(point) },
                 )
-                HorizontalDivider()
+
             }
         }
         item { Text(tr("点击地图或搜索结果添加路线点", "Tap the map or a search result to add points"), style = MaterialTheme.typography.titleMedium) }
         item {
-            Card(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp)) {
+            AtlasCard(Modifier.fillMaxWidth(), shape = MaterialTheme.shapes.large) {
                 AtlasMap(
                     selected = state.selectedPoint,
                     route = state.routeDraft,
@@ -381,7 +403,7 @@ private fun RoutePage(state: AtlasUiState, viewModel: AtlasViewModel, modifier: 
             item { Text(tr("暂无已保存路线", "No saved routes"), color = MaterialTheme.colorScheme.onSurfaceVariant) }
         } else {
             items(state.savedRoutes, key = { it.id }) { route ->
-                ListItem(
+                AtlasListItem(
                     headlineContent = { Text(route.name, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                     supportingContent = { Text(if (LocalEnglish.current) "${route.points.size} points" else "${route.points.size} 个点") },
                     leadingContent = { Icon(Icons.Outlined.Map, null) },
@@ -393,7 +415,7 @@ private fun RoutePage(state: AtlasUiState, viewModel: AtlasViewModel, modifier: 
                     },
                     modifier = Modifier.fillMaxWidth().clickable { viewModel.loadRoute(route) },
                 )
-                HorizontalDivider()
+
             }
         }
     }
@@ -442,7 +464,7 @@ private fun RenameDialog(
 @Composable
 private fun SimulationModeCard(state: AtlasUiState, viewModel: AtlasViewModel) {
     val editable = state.mode == SimulationMode.STOPPED || (state.mode == SimulationMode.ROUTE && state.routePaused)
-    Card(Modifier.fillMaxWidth()) {
+    AtlasCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(tr("模拟方式", "Simulation mode"), style = MaterialTheme.typography.titleMedium)
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -548,28 +570,14 @@ private fun SimulationModeCard(state: AtlasUiState, viewModel: AtlasViewModel) {
 private fun SettingsPage(state: AtlasUiState, viewModel: AtlasViewModel, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val parametersEditable = state.mode == SimulationMode.STOPPED || (state.mode == SimulationMode.ROUTE && state.routePaused)
-    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(18.dp)) {
-        Card(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(tr("运行环境", "Environment"), style = MaterialTheme.typography.titleMedium)
-                val rootText = when (state.rootAvailable) {
-                    null -> tr("正在检测 Root", "Checking root")
-                    true -> tr("Root 可用", "Root available")
-                    false -> tr("Root 不可用", "Root unavailable")
-                }
-                Text(rootText, color = if (state.rootAvailable == false) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary)
-                Text(
-                    tr("推荐作用域：系统框架、融合定位、Google Play 服务及厂商定位服务", "Recommended scope: system framework, fused location, Google Play services, and vendor location services."),
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Text(
-                    tr("运动传感器模拟还需勾选实际使用的目标应用", "For motion sensors, also select the target app in scope."),
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-        Card(Modifier.fillMaxWidth()) {
+    Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        EnvironmentCard(
+            state = state,
+            english = LocalEnglish.current,
+            onRefresh = { viewModel.refreshEnvironment() },
+            onOpenScope = viewModel::openLsposedScope,
+        )
+        AtlasCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(tr("外观", "Appearance"), style = MaterialTheme.typography.titleMedium)
                 BooleanSetting(
@@ -621,7 +629,7 @@ private fun SettingsPage(state: AtlasUiState, viewModel: AtlasViewModel, modifie
                 }
             }
         }
-        Card(Modifier.fillMaxWidth()) {
+        AtlasCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(tr("定位参数", "Location parameters"), style = MaterialTheme.typography.titleMedium)
                 SettingSlider(tr("海拔回退值", "Fallback elevation"), "${state.altitude.roundToInt()} m", state.altitude.toFloat(), -100f..5000f, enabled = parametersEditable) { viewModel.setAltitude(it.toDouble()) }
@@ -639,7 +647,7 @@ private fun SettingsPage(state: AtlasUiState, viewModel: AtlasViewModel, modifie
                 if (!parametersEditable) Text(tr("模拟运行中请先暂停路线或结束模拟", "Pause the route or end simulation before editing"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
         }
-        Card(Modifier.fillMaxWidth()) {
+        AtlasCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
                 Text("Hook", style = MaterialTheme.typography.titleMedium)
                 BooleanSetting(tr("调试日志", "Debug logs"), tr("用于排查模块问题", "For module troubleshooting"), state.loggingEnabled, viewModel::setLogging, parametersEditable)
@@ -681,10 +689,10 @@ private fun SettingsPage(state: AtlasUiState, viewModel: AtlasViewModel, modifie
                 )
             }
         }
-        Card(Modifier.fillMaxWidth()) {
+        AtlasCard(Modifier.fillMaxWidth()) {
             Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(tr("后台运行", "Background operation"), style = MaterialTheme.typography.titleMedium)
-                Text(tr("路线运行时保持处理器唤醒。允许后台运行可避免熄屏后被系统冻结。", "The processor stays awake during routes. Allowing background operation helps prevent screen-off freezing."), style = MaterialTheme.typography.bodySmall)
+                Text(tr("路线运行时保持处理器唤醒。允许后台运行可避免熄屏后被系统冻结。", "The processor stays awake during routes. Allowing background operation helps prevent screen-off freezing."), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 OutlinedButton(onClick = {
                     context.startActivity(
                         Intent(AndroidSettings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
@@ -692,7 +700,7 @@ private fun SettingsPage(state: AtlasUiState, viewModel: AtlasViewModel, modifie
                 }) { Text(tr("允许后台运行", "Allow background operation")) }
             }
         }
-        Text("地图：OpenStreetMap · 搜索：Nominatim · 地形：Copernicus DEM / Open-Meteo", style = MaterialTheme.typography.bodySmall)
+        Text("地图：OpenStreetMap · 搜索：Nominatim · 地形：Copernicus DEM / Open-Meteo", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(8.dp))
     }
 }
@@ -709,8 +717,9 @@ private fun SettingSlider(label: String, valueLabel: String, value: Float, range
 private fun BooleanSetting(title: String, description: String, checked: Boolean, onChecked: (Boolean) -> Unit, enabled: Boolean = true) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text(title)
-            Text(description, style = MaterialTheme.typography.bodySmall, maxLines = 2)
+            Text(title, color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.38f))
+            Text(description, style = MaterialTheme.typography.bodySmall, maxLines = 2,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 1f else 0.38f))
         }
         Spacer(Modifier.width(12.dp))
         Switch(checked = checked, onCheckedChange = onChecked, enabled = enabled)
@@ -764,7 +773,7 @@ private fun formatNumber(value: Double): String =
 
 @Composable
 private fun SelectedPointCard(point: MapPoint) {
-    Card(Modifier.fillMaxWidth()) {
+    AtlasCard(Modifier.fillMaxWidth()) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Text(point.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold)
             if (point.address.isNotBlank()) Text(point.address, style = MaterialTheme.typography.bodySmall)

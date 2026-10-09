@@ -2,7 +2,11 @@ package dev.aclaniakea.atlasmock.ui
 
 import android.Manifest
 import android.content.pm.PackageManager
-import android.graphics.Color
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Paint
+import android.graphics.Path
+import android.graphics.drawable.BitmapDrawable
 import android.location.Location
 import android.location.LocationManager
 import android.os.Build
@@ -30,6 +34,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -55,6 +60,14 @@ fun AtlasMap(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val colors = MaterialTheme.colorScheme
+    val density = context.resources.displayMetrics.density
+    val markerIcon = remember(colors.primary, colors.onPrimary, density) {
+        mapMarker(context, colors.primary.toArgb(), colors.onPrimary.toArgb(), pin = true)
+    }
+    val deviceIcon = remember(colors.tertiary, colors.onTertiary, density) {
+        mapMarker(context, colors.tertiary.toArgb(), colors.onTertiary.toArgb(), pin = false)
+    }
     val latestTap by rememberUpdatedState(onTap)
     var mapView by remember { mutableStateOf<MapView?>(null) }
     var lastSelected by remember { mutableStateOf<MapPoint?>(null) }
@@ -106,8 +119,8 @@ fun AtlasMap(
                     map.overlays.add(Polyline().apply {
                         val displayPoints = if (closeRoute) points + points.first() else points
                         setPoints(displayPoints.map { GeoPoint(it.latitude, it.longitude) })
-                        outlinePaint.color = Color.rgb(30, 100, 210)
-                        outlinePaint.strokeWidth = 8f
+                        outlinePaint.color = colors.primary.toArgb()
+                        outlinePaint.strokeWidth = 4f * density
                     })
                 }
                 val markers = if (route.isEmpty()) listOf(selected) else route
@@ -116,6 +129,7 @@ fun AtlasMap(
                         position = GeoPoint(point.latitude, point.longitude)
                         setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
                         title = if (route.isEmpty()) point.name else "路线点 ${index + 1}"
+                        icon = markerIcon
                     })
                 }
                 realLocation?.let { location ->
@@ -124,7 +138,7 @@ fun AtlasMap(
                         setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
                         title = "真实位置"
                         subDescription = "设备定位"
-                        icon = context.getDrawable(android.R.drawable.ic_menu_mylocation)
+                        icon = deviceIcon
                     })
                 }
                 map.invalidate()
@@ -132,7 +146,8 @@ fun AtlasMap(
         )
         Surface(
             modifier = Modifier.align(Alignment.BottomStart).padding(12.dp),
-            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f),
+            color = colors.surfaceContainerHigh,
+            contentColor = colors.onSurface,
             shape = MaterialTheme.shapes.medium,
             shadowElevation = 2.dp,
         ) {
@@ -147,7 +162,8 @@ fun AtlasMap(
         }
         Surface(
             modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp),
-            color = MaterialTheme.colorScheme.surface.copy(alpha = 0.88f),
+            color = colors.surfaceContainerHigh,
+            contentColor = colors.onSurfaceVariant,
             shape = MaterialTheme.shapes.extraSmall,
         ) {
             Text(
@@ -162,6 +178,39 @@ fun AtlasMap(
         mapView?.onResume()
         onDispose { mapView?.onPause(); mapView?.onDetach() }
     }
+}
+
+/** Theme-aware pins keep map UI consistent with both static and wallpaper colors. */
+private fun mapMarker(context: android.content.Context, fill: Int, content: Int, pin: Boolean): BitmapDrawable {
+    val density = context.resources.displayMetrics.density
+    val width = if (pin) 36f else 24f
+    val height = if (pin) 44f else 24f
+    val bitmap = Bitmap.createBitmap((width * density).toInt(), (height * density).toInt(), Bitmap.Config.ARGB_8888)
+    val canvas = Canvas(bitmap).apply { scale(density, density) }
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    if (pin) {
+        val shape = Path().apply {
+            moveTo(18f, 43f)
+            cubicTo(14f, 37f, 2f, 26f, 2f, 18f)
+            cubicTo(2f, -3f, 34f, -3f, 34f, 18f)
+            cubicTo(34f, 26f, 22f, 37f, 18f, 43f)
+            close()
+        }
+        paint.color = fill
+        canvas.drawPath(shape, paint)
+        paint.color = content
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = 1.5f
+        canvas.drawPath(shape, paint)
+        paint.style = Paint.Style.FILL
+        canvas.drawCircle(18f, 17f, 6f, paint)
+    } else {
+        paint.color = content
+        canvas.drawCircle(12f, 12f, 11f, paint)
+        paint.color = fill
+        canvas.drawCircle(12f, 12f, 8f, paint)
+    }
+    return BitmapDrawable(context.resources, bitmap)
 }
 
 private fun tileSource(style: MapStyle) = when (style) {

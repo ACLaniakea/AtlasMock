@@ -17,6 +17,12 @@ location rewriting, fixed-location mode, and a time-stepped route engine. See
 `INDEPENDENT_IMPLEMENTATION.md` for the implementation-separation audit and
 `THIRD_PARTY_NOTICES.md` for the current dependency inventory.
 
+Settings group Root and LSPosed status in one environment card, with a shortcut to this module's
+scope settings. Framework status refreshes when returning to the app.
+
+Pages, map markers, and the route overlay share complete Material 3 light/dark color
+schemes, including wallpaper-derived dynamic colors when Monet is enabled.
+
 ## Build
 
 Requirements: JDK 17, Android SDK 35, and an internet connection for Gradle dependencies.

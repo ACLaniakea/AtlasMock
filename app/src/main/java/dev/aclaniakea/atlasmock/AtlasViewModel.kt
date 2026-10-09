@@ -6,6 +6,8 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.aclaniakea.atlasmock.data.LocalRepository
+import dev.aclaniakea.atlasmock.environment.LsposedBridge
+import dev.aclaniakea.atlasmock.environment.LsposedStatus
 import dev.aclaniakea.atlasmock.map.OpenStreetMapSearch
 import dev.aclaniakea.atlasmock.map.TerrainElevation
 import dev.aclaniakea.atlasmock.model.MapPoint
@@ -21,6 +23,7 @@ import dev.aclaniakea.atlasmock.service.LocationSimulationService
 import dev.aclaniakea.atlasmock.service.SimulationRuntime
 import dev.aclaniakea.atlasmock.util.AppLanguageResolver
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -38,6 +41,8 @@ data class AtlasUiState(
     val searchResults: List<MapPoint> = emptyList(),
     val searching: Boolean = false,
     val rootAvailable: Boolean? = null,
+    val lsposedStatus: LsposedStatus = LsposedStatus.CHECKING,
+    val openingLsposed: Boolean = false,
     val mode: SimulationMode = SimulationMode.STOPPED,
     val routePaused: Boolean = false,
     val speed: Double = 1.4,
@@ -82,15 +87,10 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
         }.getOrDefault(AppLanguage.SYSTEM),
     ))
     val state: StateFlow<AtlasUiState> = mutableState.asStateFlow()
+    private var environmentRefreshJob: Job? = null
 
     init {
-        viewModelScope.launch {
-            val root = RootBridge.isAvailable()
-            val enabled = if (root) RootBridge.isEnabled() else false
-            val initialMode = if (enabled) SimulationMode.FIXED else SimulationMode.STOPPED
-            SimulationRuntime.mode.value = initialMode
-            mutableState.update { it.copy(rootAvailable = root, mode = initialMode) }
-        }
+        refreshEnvironment(restoreSimulation = true)
         viewModelScope.launch {
             SimulationRuntime.mode.collect { mode -> mutableState.update { it.copy(mode = mode) } }
         }
@@ -191,6 +191,40 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch { RootBridge.setLogging(value) }
     }
     fun setRouteLoop(value: Boolean) = mutableState.update { it.copy(routeLoop = value) }
+    fun refreshEnvironment(restoreSimulation: Boolean = false) {
+        if (environmentRefreshJob?.isActive == true) return
+        environmentRefreshJob = viewModelScope.launch {
+            mutableState.update { it.copy(lsposedStatus = LsposedStatus.CHECKING) }
+            val root = RootBridge.isAvailable()
+            mutableState.update { it.copy(rootAvailable = root) }
+            if (restoreSimulation) {
+                val enabled = root && RootBridge.isEnabled()
+                SimulationRuntime.mode.value = if (enabled) SimulationMode.FIXED else SimulationMode.STOPPED
+            }
+            val lsposed = LsposedBridge.status(root)
+            mutableState.update { it.copy(lsposedStatus = lsposed) }
+        }
+    }
+
+    fun openLsposedScope() {
+        if (state.value.openingLsposed) return
+        viewModelScope.launch {
+            mutableState.update { it.copy(openingLsposed = true) }
+            try {
+                LsposedBridge.openModuleScope(getApplication()).onFailure {
+                    mutableState.update { current ->
+                        current.copy(message = localized(
+                            "无法打开 LSPosed，请确认框架已运行并已授予 Root 权限",
+                            "Could not open LSPosed. Check that the framework is running and root access is granted.",
+                        ))
+                    }
+                }
+            } finally {
+                mutableState.update { it.copy(openingLsposed = false) }
+            }
+        }
+    }
+
     fun consumeMessage() = mutableState.update { it.copy(message = null) }
 
     private fun updateProfileSettings(transform: (AtlasUiState) -> AtlasUiState) {
