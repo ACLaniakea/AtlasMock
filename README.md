@@ -17,8 +17,19 @@ location rewriting, fixed-location mode, and a time-stepped route engine. See
 `INDEPENDENT_IMPLEMENTATION.md` for the implementation-separation audit and
 `THIRD_PARTY_NOTICES.md` for the current dependency inventory.
 
-Settings group Root and LSPosed status in one environment card, with a shortcut to this module's
-scope settings. Framework status refreshes when returning to the app.
+Settings group Root and LSPosed status in one environment card (with a shortcut to this module's
+scope settings), a background keep-alive & lock-in-recents guide tailored by OEM, and an About card
+with GitHub Releases update checking, repository/issue links, open-source notices, and diagnostic
+copying. Framework and permission status refresh when returning to the app.
+
+## Features
+
+- Fixed location and route simulation, plus **per-app independent rules** (`FIXED`, `ROUTE`, and `BYPASS`).
+- Collapsible Material 3 **capsule floating overlay** with joystick, speed multipliers (`0.5×–2×`), quick saved locations, and automatic popup when launching configured apps.
+- Per-caller system-service isolation for Wi-Fi (including Android 11–16 APEX `WifiServiceImpl`) and cell info (`com.android.phone`) using deep-cloned `Parcelable` responses.
+- `WGS-84 / GCJ-02 / BD-09` datum conversion and optional output offset, plus GPX import/export with route distance and duration estimates.
+- Concurrent indoor real-location lookup (`FUSED` / `NETWORK` / `GPS`) inside the AtlasMock map, with self-bypass so AtlasMock always displays the device's real location.
+- Power and thermal optimizations: compact single-`setprop` `debug.atlasmock.pos` ticks, idle `su` cleanup, adaptive demand-driven schedulers, UID/state caching, and memoized map redraws.
 
 Pages, map markers, and the route overlay share complete Material 3 light/dark color
 schemes, including wallpaper-derived dynamic colors when Monet is enabled.
@@ -34,10 +45,9 @@ Requirements: JDK 17, Android SDK 35, and an internet connection for Gradle depe
 ## Device setup
 
 1. Install the APK on a rooted device with LSPosed.
-2. Enable AtlasMock in LSPosed. Select **System Framework** as the minimum scope; add an individual
-   target app if its client-side location wrapper also needs interception.
+2. Enable AtlasMock in LSPosed. Select **System Framework** (`android`) and **Phone Services** (`com.android.phone`) as the recommended minimum scope; add an individual target app if its client-side fused location wrapper or motion sensors also need interception.
 3. Reboot or restart the selected scopes.
-4. Open AtlasMock, grant Root and notification access, choose a point, and start simulation.
+4. Open AtlasMock, grant Root, notification, and overlay access, choose a point/route or configure per-app rules, and start simulation.
 
 The control properties intentionally disappear after reboot. AtlasMock marks rewritten locations
 with the `atlasmock.active` extra; it does not implement mock-detection concealment.

@@ -21,8 +21,8 @@ internal object SyntheticGnss {
     private const val FLAG_CARRIER = 1 shl 3
     private const val FLAG_BASEBAND_CN0 = 1 shl 4
 
-    fun statusOrNull(): Any? {
-        val data = snapshot() ?: return null
+    fun statusOrNull(packageName: String? = null): Any? {
+        val data = snapshot(packageName) ?: return null
         return runCatching {
             XposedHelpers.callStaticMethod(
                 GnssStatus::class.java,
@@ -38,8 +38,8 @@ internal object SyntheticGnss {
         }.getOrNull()
     }
 
-    private fun snapshot(): Snapshot? {
-        val state = MockStateReader.read() ?: return null
+    private fun snapshot(packageName: String?): Snapshot? {
+        val state = MockStateReader.readForPackage(packageName) ?: return null
         if (!state.forgeGnssStatus) return null
         val count = state.satelliteCount
         val packed = IntArray(count)
@@ -77,14 +77,14 @@ internal object SyntheticGnss {
         return Snapshot(count, packed, cn0, elevation, azimuth, frequency, baseband)
     }
 
-    fun replaceCallbackArguments(args: Array<Any?>) {
+    fun replaceCallbackArguments(args: Array<Any?>, packageName: String? = null) {
         if (args.isEmpty()) return
         if (args[0] is GnssStatus) {
-            statusOrNull()?.let { args[0] = it }
+            statusOrNull(packageName)?.let { args[0] = it }
             return
         }
         if (args[0] is Int) {
-            val data = snapshot() ?: return
+            val data = snapshot(packageName) ?: return
             args[0] = data.count
             if (args.getOrNull(1) is IntArray) args[1] = data.packed
             if (args.getOrNull(2) is FloatArray) args[2] = data.cn0

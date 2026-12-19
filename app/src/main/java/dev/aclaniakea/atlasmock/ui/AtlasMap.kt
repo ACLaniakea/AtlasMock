@@ -1,6 +1,7 @@
 package dev.aclaniakea.atlasmock.ui
 
 import android.Manifest
+import android.content.Context
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -8,17 +9,22 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.drawable.BitmapDrawable
 import android.location.Location
+import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Build
 import android.os.CancellationSignal
+import android.os.Looper
 import android.view.MotionEvent
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.MyLocation
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -41,6 +47,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import dev.aclaniakea.atlasmock.model.MapPoint
 import dev.aclaniakea.atlasmock.model.MapStyle
+import dev.aclaniakea.atlasmock.util.AppLanguageResolver
 import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.GeoPoint
@@ -48,6 +55,8 @@ import org.osmdroid.util.MapTileIndex
 import org.osmdroid.views.MapView
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polyline
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.hypot
 
 @Composable
@@ -62,22 +71,58 @@ fun AtlasMap(
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     val density = context.resources.displayMetrics.density
+    val tapLabel = AppLanguageResolver.text(context, "地图选点", "Map pin")
+    val realLocationTitle = AppLanguageResolver.text(context, "真实位置", "Real location")
+    val realLocationDesc = AppLanguageResolver.text(context, "设备定位", "Device location")
+    val locateDesc = AppLanguageResolver.text(context, "回到真实位置", "Locate real position")
+    val latestTapLabel by rememberUpdatedState(tapLabel)
+    val latestTap by rememberUpdatedState(onTap)
+
     val markerIcon = remember(colors.primary, colors.onPrimary, density) {
         mapMarker(context, colors.primary.toArgb(), colors.onPrimary.toArgb(), pin = true)
     }
     val deviceIcon = remember(colors.tertiary, colors.onTertiary, density) {
         mapMarker(context, colors.tertiary.toArgb(), colors.onTertiary.toArgb(), pin = false)
     }
-    val latestTap by rememberUpdatedState(onTap)
+
     var mapView by remember { mutableStateOf<MapView?>(null) }
     var lastSelected by remember { mutableStateOf<MapPoint?>(null) }
+    var lastStyle by remember { mutableStateOf<MapStyle?>(null) }
+    var lastOverlayKey by remember { mutableStateOf<Any?>(null) }
     var realLocation by remember { mutableStateOf<Location?>(null) }
+    var locating by remember { mutableStateOf(false) }
+    var activeCancellation by remember { mutableStateOf<CancellationSignal?>(null) }
+
     LaunchedEffect(Unit) { realLocation = latestKnownLocation(context) }
+
+    fun triggerLocate() {
+        val map = mapView ?: return
+        activeCancellation?.cancel()
+        activeCancellation = centerOnDevice(
+            context = context,
+            map = map,
+            onLocatingChanged = { locating = it },
+            onLocation = { location -> realLocation = location },
+        )
+    }
+
     val locationPermission = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions(),
     ) { granted ->
-        if (granted[Manifest.permission.ACCESS_FINE_LOCATION] == true || granted[Manifest.permission.ACCESS_COARSE_LOCATION] == true) {
-            mapView?.let { centerOnDevice(context, it) { location -> realLocation = location } }
+        if (granted[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            granted[Manifest.permission.ACCESS_COARSE_LOCATION] == true
+        ) {
+            triggerLocate()
+        } else {
+            Toast.makeText(
+                context,
+                AppLanguageResolver.text(
+                    context,
+                    "需要定位权限才能获取真实位置",
+                    "Location permission is required to locate device",
+                ),
+                Toast.LENGTH_SHORT,
+            ).show()
         }
     }
 
@@ -87,6 +132,7 @@ fun AtlasMap(
             factory = {
                 MapView(context).apply {
                     setTileSource(tileSource(style))
+                    lastStyle = style
                     setMultiTouchControls(true)
                     minZoomLevel = 3.0
                     maxZoomLevel = 20.0
@@ -100,7 +146,7 @@ fun AtlasMap(
                             MotionEvent.ACTION_UP -> if (hypot(event.x - downX, event.y - downY) < 20f) {
                                 view.performClick()
                                 val point = projection.fromPixels(event.x.toInt(), event.y.toInt()) as GeoPoint
-                                latestTap(MapPoint(point.latitude, point.longitude, "地图选点"))
+                                latestTap(MapPoint(point.latitude, point.longitude, latestTapLabel))
                             }
                         }
                         false
@@ -109,39 +155,49 @@ fun AtlasMap(
                 }
             },
             update = { map ->
-                map.setTileSource(tileSource(style))
+                if (lastStyle != style) {
+                    map.setTileSource(tileSource(style))
+                    lastStyle = style
+                }
                 if (lastSelected?.latitude != selected.latitude || lastSelected?.longitude != selected.longitude) {
                     map.controller.animateTo(GeoPoint(selected.latitude, selected.longitude))
                     lastSelected = selected
                 }
-                map.overlays.removeAll { it is Marker || it is Polyline }
-                route.takeIf { it.size >= 2 }?.let { points ->
-                    map.overlays.add(Polyline().apply {
-                        val displayPoints = if (closeRoute) points + points.first() else points
-                        setPoints(displayPoints.map { GeoPoint(it.latitude, it.longitude) })
-                        outlinePaint.color = colors.primary.toArgb()
-                        outlinePaint.strokeWidth = 4f * density
-                    })
+                val primaryArgb = colors.primary.toArgb()
+                val realLat = realLocation?.latitude
+                val realLon = realLocation?.longitude
+                val overlayKey = listOf(selected.latitude, selected.longitude, selected.name, route, closeRoute, realLat, realLon, primaryArgb)
+                if (overlayKey != lastOverlayKey) {
+                    lastOverlayKey = overlayKey
+                    map.overlays.removeAll { it is Marker || it is Polyline }
+                    route.takeIf { it.size >= 2 }?.let { points ->
+                        map.overlays.add(Polyline().apply {
+                            val displayPoints = if (closeRoute) points + points.first() else points
+                            setPoints(displayPoints.map { GeoPoint(it.latitude, it.longitude) })
+                            outlinePaint.color = primaryArgb
+                            outlinePaint.strokeWidth = 4f * density
+                        })
+                    }
+                    val markers = if (route.isEmpty()) listOf(selected) else route
+                    markers.forEachIndexed { index, point ->
+                        map.overlays.add(Marker(map).apply {
+                            position = GeoPoint(point.latitude, point.longitude)
+                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
+                            title = if (route.isEmpty()) point.name else "路线点 ${index + 1}"
+                            icon = markerIcon
+                        })
+                    }
+                    realLocation?.let { location ->
+                        map.overlays.add(Marker(map).apply {
+                            position = GeoPoint(location.latitude, location.longitude)
+                            setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
+                            title = realLocationTitle
+                            subDescription = realLocationDesc
+                            icon = deviceIcon
+                        })
+                    }
+                    map.invalidate()
                 }
-                val markers = if (route.isEmpty()) listOf(selected) else route
-                markers.forEachIndexed { index, point ->
-                    map.overlays.add(Marker(map).apply {
-                        position = GeoPoint(point.latitude, point.longitude)
-                        setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_BOTTOM)
-                        title = if (route.isEmpty()) point.name else "路线点 ${index + 1}"
-                        icon = markerIcon
-                    })
-                }
-                realLocation?.let { location ->
-                    map.overlays.add(Marker(map).apply {
-                        position = GeoPoint(location.latitude, location.longitude)
-                        setAnchor(Marker.ANCHOR_CENTER, Marker.ANCHOR_CENTER)
-                        title = "真实位置"
-                        subDescription = "设备定位"
-                        icon = deviceIcon
-                    })
-                }
-                map.invalidate()
             },
         )
         Surface(
@@ -151,13 +207,28 @@ fun AtlasMap(
             shape = MaterialTheme.shapes.medium,
             shadowElevation = 2.dp,
         ) {
-            IconButton(onClick = {
-                val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
-                    ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
-                if (granted) mapView?.let { centerOnDevice(context, it) { location -> realLocation = location } }
-                else locationPermission.launch(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION))
-            }) {
-                Icon(Icons.Outlined.MyLocation, contentDescription = "回到真实位置")
+            IconButton(
+                enabled = !locating,
+                onClick = {
+                    val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+                    if (granted) {
+                        triggerLocate()
+                    } else {
+                        locationPermission.launch(
+                            arrayOf(
+                                Manifest.permission.ACCESS_FINE_LOCATION,
+                                Manifest.permission.ACCESS_COARSE_LOCATION,
+                            ),
+                        )
+                    }
+                },
+            ) {
+                if (locating) {
+                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                } else {
+                    Icon(Icons.Outlined.MyLocation, contentDescription = locateDesc)
+                }
             }
         }
         Surface(
@@ -176,12 +247,17 @@ fun AtlasMap(
 
     DisposableEffect(Unit) {
         mapView?.onResume()
-        onDispose { mapView?.onPause(); mapView?.onDetach() }
+        onDispose {
+            activeCancellation?.cancel()
+            activeCancellation = null
+            mapView?.onPause()
+            mapView?.onDetach()
+        }
     }
 }
 
 /** Theme-aware pins keep map UI consistent with both static and wallpaper colors. */
-private fun mapMarker(context: android.content.Context, fill: Int, content: Int, pin: Boolean): BitmapDrawable {
+private fun mapMarker(context: Context, fill: Int, content: Int, pin: Boolean): BitmapDrawable {
     val density = context.resources.displayMetrics.density
     val width = if (pin) 36f else 24f
     val height = if (pin) 44f else 24f
@@ -231,42 +307,163 @@ private object EsriWorldImagery : OnlineTileSourceBase(
             "${MapTileIndex.getZoom(pMapTileIndex)}/${MapTileIndex.getY(pMapTileIndex)}/${MapTileIndex.getX(pMapTileIndex)}"
 }
 
-private fun centerOnDevice(context: android.content.Context, map: MapView, onLocation: (Location) -> Unit) {
-    val manager = context.getSystemService(LocationManager::class.java) ?: return
-    val hasFineLocation = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
-    val fallback = listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)
-        .mapNotNull { runCatching { manager.getLastKnownLocation(it) }.getOrNull() }
-        .maxByOrNull { it.time }
-    fun move(location: Location?) {
-        location?.let {
-            onLocation(it)
-            map.post { map.controller.setCenter(GeoPoint(it.latitude, it.longitude)) }
-        }
-    }
-    // A cached network/passive fix is generally available immediately. Center on it first,
-    // then replace it with a fresher fix when the provider responds.
-    move(fallback)
-    try {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            val cancellation = CancellationSignal()
-            val provider = if (hasFineLocation) LocationManager.GPS_PROVIDER else LocationManager.NETWORK_PROVIDER
-            manager.getCurrentLocation(provider, cancellation, context.mainExecutor) { move(it ?: fallback) }
-        } else {
-            move(fallback)
-        }
-    } catch (_: SecurityException) {
-        move(fallback)
-    } catch (_: IllegalArgumentException) {
-        move(fallback)
-    }
+private fun supportedProviders(manager: LocationManager, includePassive: Boolean): List<String> = buildList {
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) add(LocationManager.FUSED_PROVIDER)
+    add(LocationManager.NETWORK_PROVIDER)
+    add(LocationManager.GPS_PROVIDER)
+    if (includePassive) add(LocationManager.PASSIVE_PROVIDER)
+}.filter { provider ->
+    runCatching { manager.allProviders.contains(provider) }.getOrDefault(false)
 }
 
-private fun latestKnownLocation(context: android.content.Context): Location? {
+private fun isAtlasMockLocation(location: Location): Boolean =
+    runCatching { location.extras?.getBoolean("atlasmock.active", false) == true }.getOrDefault(false)
+
+private fun centerOnDevice(
+    context: Context,
+    map: MapView,
+    onLocatingChanged: (Boolean) -> Unit,
+    onLocation: (Location) -> Unit,
+): CancellationSignal? {
+    val manager = context.getSystemService(LocationManager::class.java) ?: return null
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && !runCatching { manager.isLocationEnabled }.getOrDefault(true)) {
+        Toast.makeText(
+            context,
+            AppLanguageResolver.text(
+                context,
+                "请先开启系统位置信息",
+                "Enable system location services first",
+            ),
+            Toast.LENGTH_SHORT,
+        ).show()
+        return null
+    }
+
+    val hasFineLocation = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED
+    val fallback = supportedProviders(manager, includePassive = true)
+        .mapNotNull { runCatching { manager.getLastKnownLocation(it) }.getOrNull() }
+        .filterNot(::isAtlasMockLocation)
+        .maxByOrNull { it.time }
+
+    var bestLocation: Location? = null
+    val movedOnce = AtomicBoolean(false)
+    val finished = AtomicBoolean(false)
+
+    fun applyLocation(location: Location) {
+        if (isAtlasMockLocation(location)) return
+        val currentBest = bestLocation
+        val shouldApply = currentBest == null ||
+            !movedOnce.get() ||
+            location.accuracy < currentBest.accuracy
+        if (!shouldApply) return
+        bestLocation = location
+        movedOnce.set(true)
+        onLocation(location)
+        map.post { map.controller.animateTo(GeoPoint(location.latitude, location.longitude)) }
+    }
+
+    fallback?.let(::applyLocation)
+
+    val candidateProviders = supportedProviders(manager, includePassive = false)
+        .filter { provider -> hasFineLocation || provider != LocationManager.GPS_PROVIDER }
+        .filter { provider -> runCatching { manager.isProviderEnabled(provider) }.getOrDefault(false) }
+
+    if (candidateProviders.isEmpty()) {
+        if (!movedOnce.get()) {
+            Toast.makeText(
+                context,
+                AppLanguageResolver.text(
+                    context,
+                    "暂时无法获取当前真实位置，请检查定位开关或网络",
+                    "Could not determine real location; check location settings or network",
+                ),
+                Toast.LENGTH_SHORT,
+            ).show()
+        }
+        return null
+    }
+
+    val cancellation = CancellationSignal()
+    val remaining = AtomicInteger(candidateProviders.size)
+
+    fun finishAll() {
+        if (!finished.compareAndSet(false, true)) return
+        onLocatingChanged(false)
+        if (!movedOnce.get()) {
+            map.post {
+                Toast.makeText(
+                    context,
+                    AppLanguageResolver.text(
+                        context,
+                        "暂时无法获取当前真实位置，请检查定位开关或网络",
+                        "Could not determine real location; check location settings or network",
+                    ),
+                    Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
+    onLocatingChanged(true)
+    val timeoutRunnable = Runnable {
+        cancellation.cancel()
+        finishAll()
+    }
+    map.postDelayed(timeoutRunnable, 10_000L)
+
+    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+        candidateProviders.forEach { provider ->
+            try {
+                manager.getCurrentLocation(provider, cancellation, context.mainExecutor) { location ->
+                    if (location != null) applyLocation(location)
+                    if (remaining.decrementAndGet() <= 0) {
+                        map.removeCallbacks(timeoutRunnable)
+                        finishAll()
+                    }
+                }
+            } catch (_: Throwable) {
+                if (remaining.decrementAndGet() <= 0) {
+                    map.removeCallbacks(timeoutRunnable)
+                    finishAll()
+                }
+            }
+        }
+    } else {
+        candidateProviders.forEach { provider ->
+            try {
+                @Suppress("DEPRECATION")
+                manager.requestSingleUpdate(
+                    provider,
+                    object : LocationListener {
+                        override fun onLocationChanged(location: Location) {
+                            applyLocation(location)
+                            if (remaining.decrementAndGet() <= 0) {
+                                map.removeCallbacks(timeoutRunnable)
+                                finishAll()
+                            }
+                        }
+                    },
+                    Looper.getMainLooper(),
+                )
+            } catch (_: Throwable) {
+                if (remaining.decrementAndGet() <= 0) {
+                    map.removeCallbacks(timeoutRunnable)
+                    finishAll()
+                }
+            }
+        }
+    }
+
+    return cancellation
+}
+
+private fun latestKnownLocation(context: Context): Location? {
     val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
         ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
     if (!granted) return null
     val manager = context.getSystemService(LocationManager::class.java) ?: return null
-    return listOf(LocationManager.GPS_PROVIDER, LocationManager.NETWORK_PROVIDER, LocationManager.PASSIVE_PROVIDER)
+    return supportedProviders(manager, includePassive = true)
         .mapNotNull { runCatching { manager.getLastKnownLocation(it) }.getOrNull() }
+        .filterNot(::isAtlasMockLocation)
         .maxByOrNull { it.time }
 }

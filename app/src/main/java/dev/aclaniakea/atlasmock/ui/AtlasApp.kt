@@ -22,8 +22,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Apps
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Edit
+import androidx.compose.material.icons.outlined.FileDownload
+import androidx.compose.material.icons.outlined.FileUpload
 import androidx.compose.material.icons.outlined.History
 import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.Place
@@ -81,9 +84,15 @@ import dev.aclaniakea.atlasmock.AtlasViewModel
 import dev.aclaniakea.atlasmock.model.MapPoint
 import dev.aclaniakea.atlasmock.model.MapStyle
 import dev.aclaniakea.atlasmock.model.AppLanguage
+import dev.aclaniakea.atlasmock.model.AppSessionState
+import dev.aclaniakea.atlasmock.model.SavedRoute
 import dev.aclaniakea.atlasmock.model.SimulationMode
 import dev.aclaniakea.atlasmock.model.RouteBehavior
 import dev.aclaniakea.atlasmock.model.ThemeMode
+import dev.aclaniakea.atlasmock.route.RouteInterpolator
+import dev.aclaniakea.atlasmock.util.CoordinateDatum
+import dev.aclaniakea.atlasmock.util.CoordinateOffsetMode
+import dev.aclaniakea.atlasmock.util.CoordinateTransform
 import java.text.DateFormat
 import java.util.Date
 import kotlin.math.roundToInt
@@ -106,6 +115,9 @@ fun AtlasApp(viewModel: AtlasViewModel) {
     }
     val snackbar = remember { SnackbarHostState() }
     var destination by remember { mutableIntStateOf(0) }
+    LaunchedEffect(state.pickingForPackage) {
+        if (state.pickingForPackage != null) destination = 0
+    }
     LaunchedEffect(state.message) {
         state.message?.let { snackbar.showSnackbar(it); viewModel.consumeMessage() }
     }
@@ -128,6 +140,7 @@ fun AtlasApp(viewModel: AtlasViewModel) {
         val destinations = listOf(
             Destination(tr("定位", "Location"), Icons.Outlined.Place),
             Destination(tr("路线", "Route"), Icons.Outlined.Route),
+            Destination(tr("应用", "Apps"), Icons.Outlined.Apps),
             Destination(tr("设置", "Settings"), Icons.Outlined.Settings),
         )
         AtlasTheme(monetEnabled = state.monetEnabled, themeMode = state.themeMode) {
@@ -168,6 +181,16 @@ fun AtlasApp(viewModel: AtlasViewModel) {
                 when (destination) {
                     0 -> LocationPage(state, viewModel, Modifier.padding(padding))
                     1 -> RoutePage(state, viewModel, Modifier.padding(padding))
+                    2 -> AppRulesPage(
+                        state = state,
+                        viewModel = viewModel,
+                        english = english,
+                        onPickLocationOnMap = { pkg ->
+                            viewModel.startPickingLocationForApp(pkg)
+                            destination = 0
+                        },
+                        modifier = Modifier.padding(padding),
+                    )
                     else -> SettingsPage(state, viewModel, Modifier.padding(padding))
                 }
             }
@@ -178,10 +201,23 @@ fun AtlasApp(viewModel: AtlasViewModel) {
 @Composable
 private fun StatusBadge(state: AtlasUiState) {
     val colors = MaterialTheme.colorScheme
+    val activeApps = state.activeAppStates.values.count {
+        it.state == AppSessionState.FIXED ||
+            it.state == AppSessionState.RUNNING ||
+            it.state == AppSessionState.PAUSED ||
+            it.state == AppSessionState.PREPARED ||
+            it.state == AppSessionState.BYPASS
+    }
     val (text, container, content) = when {
         state.rootAvailable == null -> Triple(tr("检测中", "Checking"), colors.surfaceContainerHigh, colors.onSurfaceVariant)
         state.rootAvailable == false -> Triple(tr("无 Root", "No root"), colors.errorContainer, colors.onErrorContainer)
+        state.mode != SimulationMode.STOPPED && activeApps > 0 -> Triple(
+            tr("全局+${activeApps}应用", "Global+$activeApps"),
+            colors.primaryContainer,
+            colors.onPrimaryContainer,
+        )
         state.mode != SimulationMode.STOPPED -> Triple(tr("运行中", "Running"), colors.primaryContainer, colors.onPrimaryContainer)
+        activeApps > 0 -> Triple(tr("$activeApps 应用运行中", "$activeApps active"), colors.primaryContainer, colors.onPrimaryContainer)
         else -> Triple(tr("已就绪", "Ready"), colors.secondaryContainer, colors.onSecondaryContainer)
     }
     Surface(
@@ -202,6 +238,29 @@ private fun LocationPage(state: AtlasUiState, viewModel: AtlasViewModel, modifie
     var renamePoint by remember { mutableStateOf<MapPoint?>(null) }
     var savePoint by remember { mutableStateOf(false) }
     LazyColumn(modifier.fillMaxSize(), contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        state.pickingForPackage?.let { targetPkg ->
+            val targetLabel = state.appRules.firstOrNull { it.packageName == targetPkg }?.appLabel ?: targetPkg
+            item {
+                AtlasCard(Modifier.fillMaxWidth()) {
+                    Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text(
+                            tr("正在为「$targetLabel」选择固定位置", "Picking fixed location for $targetLabel"),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(viewModel::confirmPickedLocationForApp, Modifier.weight(1f)) {
+                                Text(tr("保存到该应用", "Save to app"))
+                            }
+                            OutlinedButton(viewModel::cancelPickingForApp) {
+                                Text(tr("取消", "Cancel"))
+                            }
+                        }
+                    }
+                }
+            }
+        }
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 OutlinedTextField(
@@ -320,10 +379,19 @@ private fun LocationPage(state: AtlasUiState, viewModel: AtlasViewModel, modifie
 private fun RoutePage(state: AtlasUiState, viewModel: AtlasViewModel, modifier: Modifier = Modifier) {
     val context = LocalContext.current
     var query by remember { mutableStateOf("") }
-    var renameRoute by remember { mutableStateOf<dev.aclaniakea.atlasmock.model.SavedRoute?>(null) }
+    var renameRoute by remember { mutableStateOf<SavedRoute?>(null) }
     var saveRoute by remember { mutableStateOf(false) }
+    var exportingRoute by remember { mutableStateOf<SavedRoute?>(null) }
     val overlayPermission = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         if (AndroidSettings.canDrawOverlays(context)) viewModel.openRouteOverlay()
+    }
+    val gpxImporter = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) viewModel.importGpx(uri)
+    }
+    val gpxExporter = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/gpx+xml")) { uri ->
+        val route = exportingRoute
+        exportingRoute = null
+        if (uri != null && route != null) viewModel.exportRouteGpx(uri, route)
     }
     LazyColumn(modifier.fillMaxSize(), contentPadding = androidx.compose.foundation.layout.PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
@@ -370,11 +438,44 @@ private fun RoutePage(state: AtlasUiState, viewModel: AtlasViewModel, modifier: 
             }
         }
         item {
-            OutlinedButton(
-                onClick = { saveRoute = true },
-                enabled = state.routeDraft.size >= 2,
-                modifier = Modifier.fillMaxWidth(),
-            ) { Text(tr("保存路线", "Save route")) }
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { saveRoute = true },
+                    enabled = state.routeDraft.size >= 2,
+                    modifier = Modifier.weight(1f),
+                ) { Text(tr("保存路线", "Save route")) }
+                OutlinedButton(
+                    onClick = { gpxImporter.launch(arrayOf("*/*")) },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Icon(Icons.Outlined.FileUpload, null)
+                    Spacer(Modifier.width(4.dp))
+                    Text(tr("导入 GPX", "Import GPX"))
+                }
+            }
+        }
+        if (state.routeDraft.size >= 2) {
+            item {
+                val meters = RouteInterpolator.totalDistanceMeters(state.routeDraft, state.routeLoop)
+                val kmText = if (meters >= 1000.0) "%.2f km".format(meters / 1000.0) else "%.0f m".format(meters)
+                val durationText = if (state.speed > 0.0) {
+                    val minutes = (meters / state.speed) / 60.0
+                    if (minutes >= 60.0) {
+                        val h = (minutes / 60.0).toInt()
+                        val m = (minutes % 60.0).roundToInt()
+                        if (LocalEnglish.current) "${h}h ${m}m" else "${h} 小时 ${m} 分钟"
+                    } else {
+                        if (LocalEnglish.current) "${minutes.roundToInt()} min" else "${minutes.roundToInt()} 分钟"
+                    }
+                } else {
+                    "—"
+                }
+                Text(
+                    if (LocalEnglish.current) "Distance: $kmText · Est. duration: $durationText" else "总距离：$kmText · 预计用时：$durationText",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.primary,
+                )
+            }
         }
         item { SimulationModeCard(state, viewModel) }
         item {
@@ -409,6 +510,10 @@ private fun RoutePage(state: AtlasUiState, viewModel: AtlasViewModel, modifier: 
                     leadingContent = { Icon(Icons.Outlined.Map, null) },
                     trailingContent = {
                         Row {
+                            IconButton(onClick = {
+                                exportingRoute = route
+                                gpxExporter.launch("${route.name.replace(Regex("[^a-zA-Z0-9._\\-\\u4e00-\\u9fa5]"), "_")}.gpx")
+                            }) { Icon(Icons.Outlined.FileDownload, tr("导出 GPX", "Export GPX")) }
                             IconButton(onClick = { renameRoute = route }) { Icon(Icons.Outlined.Edit, tr("重命名", "Rename")) }
                             IconButton(onClick = { viewModel.deleteRoute(route) }) { Icon(Icons.Outlined.Delete, tr("删除", "Delete")) }
                         }
@@ -643,7 +748,40 @@ private fun SettingsPage(state: AtlasUiState, viewModel: AtlasViewModel, modifie
                     enabled = parametersEditable,
                 )
                 SettingSlider(tr("位置误差半径", "Position error radius"), "${state.jitter.roundToInt()} m", state.jitter, 0f..20f, enabled = parametersEditable && state.naturalVariationEnabled, onChange = viewModel::setJitter)
-                SettingSlider(tr("位置上报间隔", "Location update interval"), "${state.routeUpdateIntervalMillis} ms · ${1000.0 / state.routeUpdateIntervalMillis} Hz", state.routeUpdateIntervalMillis.toFloat(), 50f..1_000f, enabled = parametersEditable) { viewModel.setRouteUpdateInterval(it.toInt()) }
+                SettingSlider(
+                    tr("位置上报间隔", "Location update interval"),
+                    "${state.routeUpdateIntervalMillis} ms · %.1f Hz".format(1000.0 / state.routeUpdateIntervalMillis),
+                    state.routeUpdateIntervalMillis.toFloat().coerceIn(200f, 2_000f),
+                    200f..2_000f,
+                    enabled = parametersEditable,
+                ) { viewModel.setRouteUpdateInterval(it.toInt()) }
+                Text(
+                    tr("推荐 500–1000 ms，可显著降低后台耗电与发热", "500–1000 ms is recommended to reduce battery drain and heat"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                Text(tr("坐标偏移修正", "Coordinate offset"), style = MaterialTheme.typography.labelLarge)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    listOf(
+                        CoordinateOffsetMode.NONE to tr("不偏移", "None"),
+                        CoordinateOffsetMode.WGS84_TO_GCJ02 to "WGS→GCJ",
+                        CoordinateOffsetMode.GCJ02_TO_WGS84 to "GCJ→WGS",
+                    ).forEach { (offsetMode, label) ->
+                        FilterChip(
+                            selected = state.coordOffsetMode == offsetMode,
+                            onClick = { viewModel.setCoordOffsetMode(offsetMode) },
+                            enabled = parametersEditable,
+                            label = { Text(label, maxLines = 1) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                BooleanSetting(
+                    title = tr("悬浮窗默认收起为胶囊", "Start overlay as capsule"),
+                    description = tr("点击胶囊展开摇杆、倍速与快捷控制", "Tap the capsule to expand joystick, speed, and quick controls"),
+                    checked = state.overlayStartCollapsed,
+                    onChecked = viewModel::setOverlayStartCollapsed,
+                )
                 if (!parametersEditable) Text(tr("模拟运行中请先暂停路线或结束模拟", "Pause the route or end simulation before editing"), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
         }
@@ -689,17 +827,8 @@ private fun SettingsPage(state: AtlasUiState, viewModel: AtlasViewModel, modifie
                 )
             }
         }
-        AtlasCard(Modifier.fillMaxWidth()) {
-            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(tr("后台运行", "Background operation"), style = MaterialTheme.typography.titleMedium)
-                Text(tr("路线运行时保持处理器唤醒。允许后台运行可避免熄屏后被系统冻结。", "The processor stays awake during routes. Allowing background operation helps prevent screen-off freezing."), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                OutlinedButton(onClick = {
-                    context.startActivity(
-                        Intent(AndroidSettings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:${context.packageName}"))
-                    )
-                }) { Text(tr("允许后台运行", "Allow background operation")) }
-            }
-        }
+        BackgroundGuideCard(state = state, english = LocalEnglish.current)
+        AboutCard(state = state, viewModel = viewModel, english = LocalEnglish.current)
         Text("地图：OpenStreetMap · 搜索：Nominatim · 地形：Copernicus DEM / Open-Meteo", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         Spacer(Modifier.height(8.dp))
     }
@@ -786,23 +915,52 @@ private fun SelectedPointCard(point: MapPoint) {
 private fun CoordinateDialog(initial: MapPoint, onDismiss: () -> Unit, onConfirm: (MapPoint) -> Unit) {
     var latitude by remember { mutableStateOf(initial.latitude.toString()) }
     var longitude by remember { mutableStateOf(initial.longitude.toString()) }
+    var datum by remember { mutableStateOf(CoordinateDatum.WGS84) }
     val parsedLatitude = latitude.toDoubleOrNull()
     val parsedLongitude = longitude.toDoubleOrNull()
+    val valid = parsedLatitude != null && parsedLatitude in -90.0..90.0 && parsedLongitude != null && parsedLongitude in -180.0..180.0
+    val defaultCoordName = tr("坐标输入", "Coordinates")
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("输入坐标") },
+        title = { Text(tr("输入坐标", "Enter coordinates")) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(latitude, { latitude = it }, label = { Text("纬度 -90…90") }, singleLine = true)
-                OutlinedTextField(longitude, { longitude = it }, label = { Text("经度 -180…180") }, singleLine = true)
+                Text(tr("输入坐标系", "Input datum"), style = MaterialTheme.typography.labelLarge)
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf(
+                        CoordinateDatum.WGS84 to "WGS-84",
+                        CoordinateDatum.GCJ02 to "GCJ-02",
+                        CoordinateDatum.BD09 to "BD-09",
+                    ).forEach { (candidate, label) ->
+                        FilterChip(
+                            selected = datum == candidate,
+                            onClick = { datum = candidate },
+                            label = { Text(label, maxLines = 1) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                OutlinedTextField(latitude, { latitude = it }, label = { Text(tr("纬度 -90…90", "Latitude -90…90")) }, singleLine = true)
+                OutlinedTextField(longitude, { longitude = it }, label = { Text(tr("经度 -180…180", "Longitude -180…180")) }, singleLine = true)
+                if (datum != CoordinateDatum.WGS84 && valid) {
+                    val (wgsLat, wgsLon) = CoordinateTransform.toWgs84(parsedLatitude!!, parsedLongitude!!, datum)
+                    Text(
+                        tr("将转为 WGS-84：%.6f, %.6f", "Converted to WGS-84: %.6f, %.6f").format(wgsLat, wgsLon),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
             }
         },
         confirmButton = {
             TextButton(
-                enabled = parsedLatitude != null && parsedLatitude in -90.0..90.0 && parsedLongitude != null && parsedLongitude in -180.0..180.0,
-                onClick = { onConfirm(MapPoint(parsedLatitude!!, parsedLongitude!!, "坐标输入")) },
-            ) { Text("确定") }
+                enabled = valid,
+                onClick = {
+                    val (wgsLat, wgsLon) = CoordinateTransform.toWgs84(parsedLatitude!!, parsedLongitude!!, datum)
+                    onConfirm(MapPoint(wgsLat, wgsLon, defaultCoordName))
+                },
+            ) { Text(tr("确定", "Confirm")) }
         },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text(tr("取消", "Cancel")) } },
     )
 }

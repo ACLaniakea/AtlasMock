@@ -63,4 +63,14 @@ object RouteInterpolator {
         if (!loop || points.size < 2) return points
         return if (distanceMeters(points.last(), points.first()) <= 0.01) points else points + points.first()
     }
+
+    fun totalDistanceMeters(points: List<MapPoint>, loop: Boolean): Double {
+        val traversal = traversalPoints(points, loop)
+        if (traversal.size < 2) return 0.0
+        var total = 0.0
+        for (index in 0 until traversal.lastIndex) {
+            total += distanceMeters(traversal[index], traversal[index + 1])
+        }
+        return total
+    }
 }

@@ -48,4 +48,15 @@ class RouteInterpolatorTest {
 
         assertEquals(3, traversal.size)
     }
+
+    @Test
+    fun totalDistanceSumsSegmentsAndLoopClosure() {
+        val north = RouteInterpolator.destination(losAngeles, 500.0, 0f)
+        val east = RouteInterpolator.destination(north, 500.0, 90f)
+        val openDistance = RouteInterpolator.totalDistanceMeters(listOf(losAngeles, north, east), loop = false)
+        val loopDistance = RouteInterpolator.totalDistanceMeters(listOf(losAngeles, north, east), loop = true)
+
+        assertEquals(1000.0, openDistance, 2.0)
+        assertTrue(loopDistance > openDistance + 600.0)
+    }
 }

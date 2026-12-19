@@ -1,0 +1,31 @@
+package dev.aclaniakea.atlasmock.service
+
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import androidx.core.content.ContextCompat
+import dev.aclaniakea.atlasmock.data.LocalRepository
+import dev.aclaniakea.atlasmock.hook.ForegroundAppHook
+
+/**
+ * Receives foreground-app notifications from system_server for packages configured with popupOnOpen.
+ */
+class ForegroundAppReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        if (intent.action != ForegroundAppHook.ACTION_FOREGROUND_APP) return
+        val pkg = intent.getStringExtra(ForegroundAppHook.EXTRA_PACKAGE_NAME)?.trim().orEmpty()
+        if (pkg.isEmpty() || pkg == context.packageName) return
+        val rule = LocalRepository(context).appRule(pkg) ?: return
+        if (!rule.enabled || !rule.popupOnOpen) return
+
+        val serviceIntent = Intent(context, LocationSimulationService::class.java)
+            .setAction(LocationSimulationService.ACTION_APP_FOREGROUND)
+            .putExtra(LocationSimulationService.EXTRA_PACKAGE_NAME, pkg)
+
+        runCatching {
+            ContextCompat.startForegroundService(context, serviceIntent)
+        }.onFailure {
+            runCatching { context.startService(serviceIntent) }
+        }
+    }
+}

@@ -9,28 +9,45 @@ import android.os.SystemClock
 import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
+import dev.aclaniakea.atlasmock.hook.HookState
 import dev.aclaniakea.atlasmock.hook.MockStateReader
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.floor
 import kotlin.math.sin
 
 internal object StepSensorHook {
+    private const val DISPATCH_CACHE_TTL_MS = 150L
     private val handleTypes = ConcurrentHashMap<Int, Int>()
     private val registrations = ConcurrentHashMap<ListenerKey, Runnable>()
+    private val dispatchHookInstalled = AtomicBoolean(false)
 
-    fun install(classLoader: ClassLoader) {
-        XposedHelpers.findClassIfExists("android.hardware.SystemSensorManager", classLoader)
-            ?.let { manager ->
-                XposedBridge.hookAllMethods(manager, "registerListenerImpl", registerHook)
-                XposedBridge.hookAllMethods(manager, "unregisterListenerImpl", unregisterHook)
-            }
-        XposedHelpers.findClassIfExists(
-            "android.hardware.SystemSensorManager\$SensorEventQueue",
-            classLoader,
-        )?.let { queue ->
+    @Volatile private var targetPackageName: String? = null
+    @Volatile private var cachedClassLoader: ClassLoader? = null
+    @Volatile private var lastDispatchCheckMs: Long = 0L
+    @Volatile private var cachedDispatchState: HookState? = null
+
+    fun install(classLoader: ClassLoader, packageName: String) {
+        targetPackageName = packageName
+        cachedClassLoader = classLoader
+        val manager = XposedHelpers.findClassIfExists("android.hardware.SystemSensorManager", classLoader) ?: return
+        runCatching { XposedBridge.hookAllMethods(manager, "registerListenerImpl", registerHook) }
+        runCatching { XposedBridge.hookAllMethods(manager, "unregisterListenerImpl", unregisterHook) }
+    }
+
+    private fun ensureDispatchHookInstalled() {
+        if (!dispatchHookInstalled.compareAndSet(false, true)) return
+        val classLoader = cachedClassLoader ?: return
+        runCatching {
+            val queue = XposedHelpers.findClassIfExists(
+                "android.hardware.SystemSensorManager\$SensorEventQueue",
+                classLoader,
+            ) ?: return
             XposedBridge.hookAllMethods(queue, "dispatchSensorEvent", dispatchHook)
+        }.onFailure {
+            dispatchHookInstalled.set(false)
         }
     }
 
@@ -39,11 +56,15 @@ internal object StepSensorHook {
             if (param.hasThrowable() || param.result != true) return
             val listener = param.args.filterIsInstance<SensorEventListener>().firstOrNull() ?: return
             val sensor = param.args.filterIsInstance<Sensor>().firstOrNull() ?: return
+            if (!sensor.isRelevantSensor()) return
+            // Only hook the high-frequency dispatchSensorEvent path once a motion/step sensor is actually registered.
+            ensureDispatchHookInstalled()
             val handle = runCatching { XposedHelpers.callMethod(sensor, "getHandle") as Int }.getOrNull()
             if (handle != null) handleTypes[handle] = sensor.type
             if (!sensor.isStepSensor()) return
             val handler = param.args.filterIsInstance<Handler>().firstOrNull()
-                ?: Handler(Looper.getMainLooper())
+                ?: runCatching { Looper.getMainLooper()?.let(::Handler) }.getOrNull()
+                ?: return
             schedule(listener, sensor, handler)
         }
     }
@@ -62,7 +83,7 @@ internal object StepSensorHook {
         override fun beforeHookedMethod(param: MethodHookParam) {
             val handle = param.args.firstOrNull() as? Int ?: return
             val type = handleTypes[handle] ?: return
-            val state = MockStateReader.read() ?: return
+            val state = cachedStateForDispatch() ?: return
             if (!state.synthesizeSteps) return
             when (type) {
                 Sensor.TYPE_STEP_COUNTER, Sensor.TYPE_STEP_DETECTOR -> param.result = null
@@ -70,11 +91,29 @@ internal object StepSensorHook {
                 Sensor.TYPE_LINEAR_ACCELERATION,
                 Sensor.TYPE_GYROSCOPE -> {
                     val values = param.args.getOrNull(1) as? FloatArray ?: return
-                    rewriteMotionValues(type, values, state.speed, state.cadenceStepsPerMinute, state.motionPaused)
+                    rewriteMotionValues(
+                        type,
+                        values,
+                        state.speed,
+                        state.cadenceStepsPerMinute,
+                        state.motionPaused,
+                        state.naturalVariationEnabled,
+                    )
                     if (param.args.size > 3) param.args[3] = SystemClock.elapsedRealtimeNanos()
                 }
             }
         }
+    }
+
+    private fun cachedStateForDispatch(): HookState? {
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastDispatchCheckMs < DISPATCH_CACHE_TTL_MS) {
+            return cachedDispatchState
+        }
+        val state = MockStateReader.readForPackage(targetPackageName)
+        cachedDispatchState = state
+        lastDispatchCheckMs = now
+        return state
     }
 
     private fun schedule(listener: SensorEventListener, sensor: Sensor, handler: Handler) {
@@ -83,18 +122,31 @@ internal object StepSensorHook {
         lateinit var task: Runnable
         task = Runnable {
             if (registrations[key] !== task) return@Runnable
-            val state = MockStateReader.read()
+            val state = MockStateReader.readForPackage(targetPackageName)
             if (state != null && state.synthesizeSteps) {
                 val elapsedMinutes = (SystemClock.elapsedRealtime() - state.motionStartElapsedMs)
                     .coerceAtLeast(0L) / 60_000.0
-                val stepValue = floor(state.motionBase + if (state.motionPaused) 0.0 else accumulatedSteps(elapsedMinutes, state.cadenceStepsPerMinute, state.naturalVariationEnabled)).toFloat()
+                val stepValue = floor(
+                    state.motionBase + if (state.motionPaused) 0.0 else accumulatedSteps(
+                        elapsedMinutes,
+                        state.cadenceStepsPerMinute,
+                        state.naturalVariationEnabled,
+                    ),
+                ).toFloat()
                 if (!state.motionPaused || sensor.type == Sensor.TYPE_STEP_COUNTER) {
-                    createEvent(sensor, if (sensor.type == Sensor.TYPE_STEP_DETECTOR) 1f else stepValue)
-                        ?.let(listener::onSensorChanged)
+                    runCatching {
+                        createEvent(sensor, if (sensor.type == Sensor.TYPE_STEP_DETECTOR) 1f else stepValue)
+                            ?.let(listener::onSensorChanged)
+                    }
                 }
             }
-            val cadence = state?.let { effectiveCadence(it.cadenceStepsPerMinute, it.naturalVariationEnabled) } ?: 60f
-            handler.postDelayed(task, (60_000f / cadence).toLong().coerceAtLeast(100L))
+            val delayMs = if (state != null && state.synthesizeSteps) {
+                val cadence = effectiveCadence(state.cadenceStepsPerMinute, state.naturalVariationEnabled)
+                (60_000f / cadence).toLong().coerceAtLeast(150L)
+            } else {
+                3_000L
+            }
+            handler.postDelayed(task, delayMs)
         }
         registrations[key] = task
         handler.post(task)
@@ -112,7 +164,21 @@ internal object StepSensorHook {
     private fun Sensor.isStepSensor() =
         type == Sensor.TYPE_STEP_COUNTER || type == Sensor.TYPE_STEP_DETECTOR
 
-    private fun rewriteMotionValues(type: Int, values: FloatArray, speed: Float, cadence: Float, paused: Boolean) {
+    private fun Sensor.isRelevantSensor() =
+        type == Sensor.TYPE_STEP_COUNTER ||
+            type == Sensor.TYPE_STEP_DETECTOR ||
+            type == Sensor.TYPE_ACCELEROMETER ||
+            type == Sensor.TYPE_LINEAR_ACCELERATION ||
+            type == Sensor.TYPE_GYROSCOPE
+
+    private fun rewriteMotionValues(
+        type: Int,
+        values: FloatArray,
+        speed: Float,
+        cadence: Float,
+        paused: Boolean,
+        variationEnabled: Boolean,
+    ) {
         if (values.size < 3) return
         if (paused) {
             values[0] = 0f
@@ -121,7 +187,6 @@ internal object StepSensorHook {
             return
         }
         val seconds = SystemClock.elapsedRealtimeNanos() / 1_000_000_000.0
-        val variationEnabled = MockStateReader.read()?.naturalVariationEnabled == true
         val phase = seconds * (effectiveCadence(cadence, variationEnabled) / 60.0) * 2.0 * PI
         val runningScale = if (speed >= 2.5f) 1.85f else 1f
         val lateral = (0.22 * runningScale * sin(phase)).toFloat()

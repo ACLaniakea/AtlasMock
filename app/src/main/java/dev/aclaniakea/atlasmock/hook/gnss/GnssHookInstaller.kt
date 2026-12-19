@@ -1,37 +1,36 @@
 package dev.aclaniakea.atlasmock.hook.gnss
 
 import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
+import dev.aclaniakea.atlasmock.hook.HookSupport
 import dev.aclaniakea.atlasmock.hook.MockStateReader
 
 internal object GnssHookInstaller {
-    fun installClient(classLoader: ClassLoader) {
+    fun installClient(classLoader: ClassLoader, packageName: String) {
         listOf(
             "android.location.LocationManager\$GnssStatusTransport",
             "android.location.LocationManager\$GpsStatusTransport",
-        ).forEach { name -> hookStatusClass(name, classLoader) }
+        ).forEach { name -> hookStatusClass(name, classLoader, packageName) }
     }
 
     fun installSystemServer(classLoader: ClassLoader) {
-        hookStatusClass("android.location.IGnssStatusListener\$Stub\$Proxy", classLoader)
+        hookStatusClass("android.location.IGnssStatusListener\$Stub\$Proxy", classLoader, null)
     }
 
-    private fun hookStatusClass(name: String, classLoader: ClassLoader) {
+    private fun hookStatusClass(name: String, classLoader: ClassLoader, packageName: String?) {
+        val statusHook = object : XC_MethodHook() {
+            override fun beforeHookedMethod(param: MethodHookParam) {
+                SyntheticGnss.replaceCallbackArguments(param.args, packageName)
+            }
+        }
         XposedHelpers.findClassIfExists(name, classLoader)?.let { statusClass ->
-            XposedBridge.hookAllMethods(statusClass, "onSvStatusChanged", statusHook)
-            XposedBridge.hookAllMethods(statusClass, "onFirstFix", object : XC_MethodHook() {
+            HookSupport.hookConcreteMethods(statusClass, "onSvStatusChanged", statusHook)
+            HookSupport.hookConcreteMethods(statusClass, "onFirstFix", object : XC_MethodHook() {
                 override fun beforeHookedMethod(param: MethodHookParam) {
-                    val state = MockStateReader.read() ?: return
+                    val state = MockStateReader.readForPackage(packageName) ?: return
                     if (state.forgeGnssStatus && param.args.isNotEmpty()) param.args[0] = 800
                 }
             })
-        }
-    }
-
-    private val statusHook = object : XC_MethodHook() {
-        override fun beforeHookedMethod(param: MethodHookParam) {
-            SyntheticGnss.replaceCallbackArguments(param.args)
         }
     }
 }

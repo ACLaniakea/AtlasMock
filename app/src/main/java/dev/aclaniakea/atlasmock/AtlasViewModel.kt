@@ -2,6 +2,11 @@ package dev.aclaniakea.atlasmock
 
 import android.app.Application
 import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.graphics.drawable.Drawable
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings as AndroidSettings
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -10,18 +15,25 @@ import dev.aclaniakea.atlasmock.environment.LsposedBridge
 import dev.aclaniakea.atlasmock.environment.LsposedStatus
 import dev.aclaniakea.atlasmock.map.OpenStreetMapSearch
 import dev.aclaniakea.atlasmock.map.TerrainElevation
+import dev.aclaniakea.atlasmock.model.AppLanguage
+import dev.aclaniakea.atlasmock.model.AppMockMode
+import dev.aclaniakea.atlasmock.model.AppMockRule
+import dev.aclaniakea.atlasmock.model.AppRuntimeSnapshot
 import dev.aclaniakea.atlasmock.model.MapPoint
 import dev.aclaniakea.atlasmock.model.MapStyle
-import dev.aclaniakea.atlasmock.model.AppLanguage
 import dev.aclaniakea.atlasmock.model.MockProfile
+import dev.aclaniakea.atlasmock.model.RouteBehavior
 import dev.aclaniakea.atlasmock.model.SavedRoute
 import dev.aclaniakea.atlasmock.model.SimulationMode
-import dev.aclaniakea.atlasmock.model.RouteBehavior
 import dev.aclaniakea.atlasmock.model.ThemeMode
 import dev.aclaniakea.atlasmock.root.RootBridge
+import dev.aclaniakea.atlasmock.route.GpxCodec
 import dev.aclaniakea.atlasmock.service.LocationSimulationService
 import dev.aclaniakea.atlasmock.service.SimulationRuntime
 import dev.aclaniakea.atlasmock.util.AppLanguageResolver
+import dev.aclaniakea.atlasmock.util.CoordinateOffsetMode
+import dev.aclaniakea.atlasmock.util.UpdateCheckState
+import dev.aclaniakea.atlasmock.util.UpdateChecker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -33,6 +45,13 @@ import kotlinx.coroutines.withContext
 import java.text.DateFormat
 import java.util.Date
 
+data class InstalledAppInfo(
+    val packageName: String,
+    val label: String,
+    val isSystem: Boolean,
+    val icon: Drawable?,
+)
+
 data class AtlasUiState(
     val selectedPoint: MapPoint = MapPoint(34.052235, -118.243683, "洛杉矶"),
     val history: List<MapPoint> = emptyList(),
@@ -43,6 +62,8 @@ data class AtlasUiState(
     val rootAvailable: Boolean? = null,
     val lsposedStatus: LsposedStatus = LsposedStatus.CHECKING,
     val openingLsposed: Boolean = false,
+    val ignoringBatteryOptimizations: Boolean = false,
+    val overlayPermissionGranted: Boolean = false,
     val mode: SimulationMode = SimulationMode.STOPPED,
     val routePaused: Boolean = false,
     val speed: Double = 1.4,
@@ -57,37 +78,69 @@ data class AtlasUiState(
     val satelliteCount: Int = 24,
     val synthesizeSteps: Boolean = true,
     val cadenceStepsPerMinute: Float = 108f,
-    val routeUpdateIntervalMillis: Int = 100,
+    val routeUpdateIntervalMillis: Int = 500,
     val routeBehavior: RouteBehavior = RouteBehavior.GENERAL,
+    val coordOffsetMode: CoordinateOffsetMode = CoordinateOffsetMode.NONE,
+    val overlayStartCollapsed: Boolean = true,
     val loggingEnabled: Boolean = false,
     val monetEnabled: Boolean = true,
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val mapStyle: MapStyle = MapStyle.STREET,
     val language: AppLanguage = AppLanguage.SYSTEM,
     val routeLoop: Boolean = false,
+    val appRules: List<AppMockRule> = emptyList(),
+    val activeAppStates: Map<String, AppRuntimeSnapshot> = emptyMap(),
+    val installedApps: List<InstalledAppInfo> = emptyList(),
+    val loadingApps: Boolean = false,
+    val pickingForPackage: String? = null,
+    val updateState: UpdateCheckState = UpdateCheckState.Idle,
     val message: String? = null,
 )
 
 class AtlasViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = LocalRepository(application)
     private val preferences = application.getSharedPreferences("atlas_mock_preferences", Application.MODE_PRIVATE)
-    private val mutableState = MutableStateFlow(AtlasUiState(
-        history = repository.history(),
-        savedRoutes = repository.routes(),
-        loggingEnabled = preferences.getBoolean("logging", false),
-        monetEnabled = preferences.getBoolean("monet_enabled", true),
-        themeMode = runCatching {
-            ThemeMode.valueOf(preferences.getString("theme_mode", ThemeMode.SYSTEM.name)!!)
-        }.getOrDefault(ThemeMode.SYSTEM),
-        mapStyle = runCatching {
-            MapStyle.valueOf(preferences.getString("map_style", MapStyle.STREET.name)!!)
-        }.getOrDefault(MapStyle.STREET),
-        language = runCatching {
-            AppLanguage.valueOf(preferences.getString("language", AppLanguage.SYSTEM.name)!!)
-        }.getOrDefault(AppLanguage.SYSTEM),
-    ))
+    private val mutableState = MutableStateFlow(
+        AtlasUiState(
+            history = repository.history(),
+            savedRoutes = repository.routes(),
+            appRules = repository.appRules(),
+            speed = preferences.getFloat("speed", 1.4f).toDouble(),
+            altitude = preferences.getFloat("altitude", 80f).toDouble(),
+            accuracy = preferences.getFloat("accuracy", 8f),
+            naturalVariationEnabled = preferences.getBoolean("natural_variation", true),
+            jitter = preferences.getFloat("jitter", 3f),
+            rewriteNetworkSources = preferences.getBoolean("rewrite_network", true),
+            blockWifiSignals = preferences.getBoolean("block_wifi", true),
+            blockCellSignals = preferences.getBoolean("block_cell", true),
+            forgeGnssStatus = preferences.getBoolean("forge_gnss", true),
+            satelliteCount = preferences.getInt("satellites", 24).coerceIn(8, 40),
+            synthesizeSteps = preferences.getBoolean("synthesize_steps", true),
+            cadenceStepsPerMinute = preferences.getFloat("cadence", 108f).coerceIn(1f, 300f),
+            routeUpdateIntervalMillis = preferences.getInt("route_update_interval", 500).coerceIn(200, 2_000),
+            routeBehavior = runCatching {
+                RouteBehavior.valueOf(preferences.getString("route_behavior", RouteBehavior.GENERAL.name)!!)
+            }.getOrDefault(RouteBehavior.GENERAL),
+            coordOffsetMode = runCatching {
+                CoordinateOffsetMode.valueOf(preferences.getString("coord_offset_mode", CoordinateOffsetMode.NONE.name)!!)
+            }.getOrDefault(CoordinateOffsetMode.NONE),
+            overlayStartCollapsed = preferences.getBoolean("overlay_start_collapsed", true),
+            loggingEnabled = preferences.getBoolean("logging", false),
+            monetEnabled = preferences.getBoolean("monet_enabled", true),
+            themeMode = runCatching {
+                ThemeMode.valueOf(preferences.getString("theme_mode", ThemeMode.SYSTEM.name)!!)
+            }.getOrDefault(ThemeMode.SYSTEM),
+            mapStyle = runCatching {
+                MapStyle.valueOf(preferences.getString("map_style", MapStyle.STREET.name)!!)
+            }.getOrDefault(MapStyle.STREET),
+            language = runCatching {
+                AppLanguage.valueOf(preferences.getString("language", AppLanguage.SYSTEM.name)!!)
+            }.getOrDefault(AppLanguage.SYSTEM),
+        ),
+    )
     val state: StateFlow<AtlasUiState> = mutableState.asStateFlow()
     private var environmentRefreshJob: Job? = null
+    private var initialAppRulesSynced = false
 
     init {
         refreshEnvironment(restoreSimulation = true)
@@ -96,6 +149,11 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
         }
         viewModelScope.launch {
             SimulationRuntime.routePaused.collect { paused -> mutableState.update { it.copy(routePaused = paused) } }
+        }
+        viewModelScope.launch {
+            SimulationRuntime.activeAppStates.collect { appStates ->
+                mutableState.update { it.copy(activeAppStates = appStates) }
+            }
         }
     }
 
@@ -109,6 +167,7 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
     fun clearRoute() {
         mutableState.update { it.copy(routeDraft = emptyList()) }
     }
+
     fun saveLocation(name: String) {
         val current = mutableState.value
         val normalized = name.trim()
@@ -116,6 +175,7 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
         repository.addHistory(current.selectedPoint.copy(name = normalized))
         mutableState.update { it.copy(history = repository.history(), message = localized("位置已保存", "Location saved")) }
     }
+
     fun saveRoute(name: String) {
         val current = mutableState.value
         val normalized = name.trim()
@@ -123,6 +183,7 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
         repository.saveRoute(SavedRoute(name = normalized, points = current.routeDraft))
         mutableState.update { it.copy(savedRoutes = repository.routes(), message = localized("路线已保存", "Route saved")) }
     }
+
     fun setSpeed(value: Double) = updateProfileSettings { state ->
         val range = if (state.routeBehavior == RouteBehavior.FITNESS) {
             1000.0 / (20.0 * 60.0)..1000.0 / (2.0 * 60.0)
@@ -132,9 +193,14 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
         val speed = value.coerceIn(range.start, range.endInclusive)
         state.copy(
             speed = speed,
-            cadenceStepsPerMinute = if (state.routeBehavior == RouteBehavior.FITNESS) cadenceForPace(1000.0 / (speed * 60.0)) else state.cadenceStepsPerMinute,
+            cadenceStepsPerMinute = if (state.routeBehavior == RouteBehavior.FITNESS) {
+                cadenceForPace(1000.0 / (speed * 60.0))
+            } else {
+                state.cadenceStepsPerMinute
+            },
         )
     }
+
     fun setAltitude(value: Double) = updateProfileSettings { it.copy(altitude = value) }
     fun setAccuracy(value: Float) = updateProfileSettings { it.copy(accuracy = value) }
     fun setNaturalVariationEnabled(value: Boolean) = updateProfileSettings { it.copy(naturalVariationEnabled = value) }
@@ -146,6 +212,13 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
     fun setSatelliteCount(value: Int) = updateProfileSettings { it.copy(satelliteCount = value.coerceIn(8, 40)) }
     fun setSynthesizeSteps(value: Boolean) = updateProfileSettings { it.copy(synthesizeSteps = value) }
     fun setCadence(value: Float) = updateProfileSettings { it.copy(cadenceStepsPerMinute = value.coerceIn(60f, 240f)) }
+    fun setCoordOffsetMode(value: CoordinateOffsetMode) = updateProfileSettings { it.copy(coordOffsetMode = value) }
+
+    fun setOverlayStartCollapsed(value: Boolean) {
+        preferences.edit().putBoolean("overlay_start_collapsed", value).apply()
+        mutableState.update { it.copy(overlayStartCollapsed = value) }
+    }
+
     fun setFitnessPace(value: Double) = updateProfileSettings { state ->
         val pace = value.coerceIn(2.0, 20.0)
         state.copy(
@@ -154,10 +227,13 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
             cadenceStepsPerMinute = cadenceForPace(pace),
         )
     }
+
     fun setGeneralPreset(kilometersPerHour: Double) = updateProfileSettings { state ->
         state.copy(routeBehavior = RouteBehavior.GENERAL, speed = (kilometersPerHour / 3.6).coerceIn(0.0, 1000.0 / 3.6))
     }
-    fun setRouteUpdateInterval(value: Int) = updateProfileSettings { it.copy(routeUpdateIntervalMillis = value.coerceIn(50, 1_000)) }
+
+    fun setRouteUpdateInterval(value: Int) = updateProfileSettings { it.copy(routeUpdateIntervalMillis = value.coerceIn(200, 2_000)) }
+
     fun setRouteBehavior(value: RouteBehavior) = updateProfileSettings { state ->
         val speed = when (value) {
             RouteBehavior.GENERAL -> state.speed.coerceIn(0.0, 1000.0 / 3.6)
@@ -166,32 +242,55 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
         state.copy(
             routeBehavior = value,
             speed = speed,
-            cadenceStepsPerMinute = if (value == RouteBehavior.FITNESS) cadenceForPace(1000.0 / (speed * 60.0)) else state.cadenceStepsPerMinute,
+            cadenceStepsPerMinute = if (value == RouteBehavior.FITNESS) {
+                cadenceForPace(1000.0 / (speed * 60.0))
+            } else {
+                state.cadenceStepsPerMinute
+            },
         )
     }
+
     fun setMonetEnabled(value: Boolean) {
         preferences.edit().putBoolean("monet_enabled", value).apply()
         mutableState.update { it.copy(monetEnabled = value) }
     }
+
     fun setThemeMode(value: ThemeMode) {
         preferences.edit().putString("theme_mode", value.name).apply()
         mutableState.update { it.copy(themeMode = value) }
     }
+
     fun setMapStyle(value: MapStyle) {
         preferences.edit().putString("map_style", value.name).apply()
         mutableState.update { it.copy(mapStyle = value) }
     }
+
     fun setLanguage(value: AppLanguage) {
         preferences.edit().putString("language", value.name).apply()
         mutableState.update { it.copy(language = value) }
     }
+
     fun setLogging(value: Boolean) {
         preferences.edit().putBoolean("logging", value).apply()
         mutableState.update { it.copy(loggingEnabled = value) }
         viewModelScope.launch { RootBridge.setLogging(value) }
     }
+
     fun setRouteLoop(value: Boolean) = mutableState.update { it.copy(routeLoop = value) }
+
     fun refreshEnvironment(restoreSimulation: Boolean = false) {
+        val context = getApplication<Application>()
+        val ignoringBattery = runCatching {
+            context.getSystemService(PowerManager::class.java)
+                ?.isIgnoringBatteryOptimizations(context.packageName) == true
+        }.getOrDefault(false)
+        val overlayGranted = runCatching { AndroidSettings.canDrawOverlays(context) }.getOrDefault(false)
+        mutableState.update {
+            it.copy(
+                ignoringBatteryOptimizations = ignoringBattery,
+                overlayPermissionGranted = overlayGranted,
+            )
+        }
         if (environmentRefreshJob?.isActive == true) return
         environmentRefreshJob = viewModelScope.launch {
             mutableState.update { it.copy(lsposedStatus = LsposedStatus.CHECKING) }
@@ -200,6 +299,10 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
             if (restoreSimulation) {
                 val enabled = root && RootBridge.isEnabled()
                 SimulationRuntime.mode.value = if (enabled) SimulationMode.FIXED else SimulationMode.STOPPED
+            }
+            if (root && !initialAppRulesSynced && repository.appRules().any { it.enabled }) {
+                initialAppRulesSynced = true
+                sendServiceAction(LocationSimulationService.ACTION_SYNC_APP_RULES)
             }
             val lsposed = LsposedBridge.status(root)
             mutableState.update { it.copy(lsposedStatus = lsposed) }
@@ -213,10 +316,12 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
             try {
                 LsposedBridge.openModuleScope(getApplication()).onFailure {
                     mutableState.update { current ->
-                        current.copy(message = localized(
-                            "无法打开 LSPosed，请确认框架已运行并已授予 Root 权限",
-                            "Could not open LSPosed. Check that the framework is running and root access is granted.",
-                        ))
+                        current.copy(
+                            message = localized(
+                                "无法打开 LSPosed，请确认框架已运行并已授予 Root 权限",
+                                "Could not open LSPosed. Check that the framework is running and root access is granted.",
+                            ),
+                        )
                     }
                 }
             } finally {
@@ -225,14 +330,279 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // ==================== PER-APP RULES ====================
+
+    fun loadInstalledApps(includeSystem: Boolean = false) {
+        viewModelScope.launch {
+            mutableState.update { it.copy(loadingApps = true) }
+            val apps = withContext(Dispatchers.IO) {
+                val context = getApplication<Application>()
+                val pm = context.packageManager
+                pm.getInstalledApplications(0)
+                    .asSequence()
+                    .filter { it.packageName != context.packageName }
+                    .filter { app ->
+                        val isSystem = (app.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                            (app.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+                        includeSystem || !isSystem
+                    }
+                    .map { app ->
+                        val isSystem = (app.flags and ApplicationInfo.FLAG_SYSTEM) != 0 &&
+                            (app.flags and ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+                        InstalledAppInfo(
+                            packageName = app.packageName,
+                            label = runCatching { pm.getApplicationLabel(app).toString() }.getOrDefault(app.packageName),
+                            isSystem = isSystem,
+                            icon = runCatching { pm.getApplicationIcon(app) }.getOrNull(),
+                        )
+                    }
+                    .sortedBy { it.label.lowercase() }
+                    .toList()
+            }
+            mutableState.update { it.copy(installedApps = apps, loadingApps = false) }
+        }
+    }
+
+    fun saveAppRule(rule: AppMockRule) {
+        repository.saveAppRule(rule)
+        mutableState.update {
+            it.copy(
+                appRules = repository.appRules(),
+                message = localized("已保存 ${rule.appLabel} 的规则", "Saved rule for ${rule.appLabel}"),
+            )
+        }
+        syncAppRulesIfRoot()
+    }
+
+    fun toggleAppRule(packageName: String, enabled: Boolean) {
+        val rule = repository.appRule(packageName) ?: return
+        repository.saveAppRule(rule.copy(enabled = enabled))
+        mutableState.update { it.copy(appRules = repository.appRules()) }
+        syncAppRulesIfRoot()
+    }
+
+    fun deleteAppRule(packageName: String) {
+        repository.deleteAppRule(packageName)
+        mutableState.update {
+            it.copy(
+                appRules = repository.appRules(),
+                message = localized("已删除应用规则", "App rule deleted"),
+            )
+        }
+        syncAppRulesIfRoot()
+    }
+
+    fun openAppOverlay(packageName: String) {
+        if (state.value.rootAvailable != true) {
+            mutableState.update { it.copy(message = localized("Root 不可用", "Root is unavailable")) }
+            return
+        }
+        val intent = Intent(getApplication(), LocationSimulationService::class.java)
+            .setAction(LocationSimulationService.ACTION_APP_OVERLAY_SHOW)
+            .putExtra(LocationSimulationService.EXTRA_PACKAGE_NAME, packageName)
+        ContextCompat.startForegroundService(getApplication(), intent)
+    }
+
+    fun stopAppRuleSession(packageName: String) {
+        val intent = Intent(getApplication(), LocationSimulationService::class.java)
+            .setAction(LocationSimulationService.ACTION_APP_STOP)
+            .putExtra(LocationSimulationService.EXTRA_PACKAGE_NAME, packageName)
+        runCatching { ContextCompat.startForegroundService(getApplication(), intent) }
+    }
+
+    fun stopAllAppRules() {
+        val updated = repository.appRules().map { it.copy(enabled = false) }
+        updated.forEach(repository::saveAppRule)
+        mutableState.update {
+            it.copy(
+                appRules = repository.appRules(),
+                message = localized("已停用全部应用规则", "All app rules disabled"),
+            )
+        }
+        sendServiceAction(LocationSimulationService.ACTION_STOP_ALL_APPS)
+    }
+
+    fun startPickingLocationForApp(packageName: String) {
+        val existing = repository.appRule(packageName)
+        mutableState.update {
+            it.copy(
+                pickingForPackage = packageName,
+                selectedPoint = existing?.fixedPoint ?: it.selectedPoint,
+            )
+        }
+    }
+
+    fun cancelPickingForApp() {
+        mutableState.update { it.copy(pickingForPackage = null) }
+    }
+
+    fun confirmPickedLocationForApp() {
+        val pkg = mutableState.value.pickingForPackage ?: return
+        val point = mutableState.value.selectedPoint
+        val existing = repository.appRule(pkg)
+        val rule = existing?.copy(
+            fixedPoint = point,
+            mode = if (existing.mode == AppMockMode.BYPASS) AppMockMode.FIXED else existing.mode,
+            enabled = true,
+        ) ?: AppMockRule(
+            packageName = pkg,
+            appLabel = pkg,
+            enabled = true,
+            mode = AppMockMode.FIXED,
+            fixedPoint = point,
+            popupOnOpen = false,
+        )
+        repository.saveAppRule(rule)
+        mutableState.update {
+            it.copy(
+                appRules = repository.appRules(),
+                pickingForPackage = null,
+                message = localized("已更新 ${rule.appLabel} 的固定位置", "Updated fixed location for ${rule.appLabel}"),
+            )
+        }
+        syncAppRulesIfRoot()
+    }
+
+    private fun syncAppRulesIfRoot() {
+        if (state.value.rootAvailable == true) {
+            sendServiceAction(LocationSimulationService.ACTION_SYNC_APP_RULES)
+        }
+    }
+
+    private fun sendServiceAction(action: String) {
+        val intent = Intent(getApplication(), LocationSimulationService::class.java).setAction(action)
+        runCatching { ContextCompat.startForegroundService(getApplication(), intent) }
+            .onFailure { runCatching { getApplication<Application>().startService(intent) } }
+    }
+
+    // ==================== GPX IMPORT / EXPORT ====================
+
+    fun importGpx(uri: Uri) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                getApplication<Application>().contentResolver.openInputStream(uri)?.use { stream ->
+                    GpxCodec.parse(stream)
+                } ?: Result.failure(IllegalStateException("Unable to read GPX file"))
+            }
+            result.fold(
+                onSuccess = { points ->
+                    if (points.size < 2) {
+                        mutableState.update {
+                            it.copy(message = localized("GPX 至少需要 2 个有效坐标点", "GPX needs at least 2 valid points"))
+                        }
+                    } else {
+                        val route = SavedRoute(
+                            name = "GPX ${DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date())}",
+                            points = points,
+                        )
+                        repository.saveRoute(route)
+                        mutableState.update {
+                            it.copy(
+                                routeDraft = points,
+                                selectedPoint = points.first(),
+                                savedRoutes = repository.routes(),
+                                message = localized("已导入 ${points.size} 个 GPX 路线点", "Imported ${points.size} GPX points"),
+                            )
+                        }
+                    }
+                },
+                onFailure = { error ->
+                    mutableState.update {
+                        it.copy(message = localized("GPX 导入失败：${error.message}", "GPX import failed: ${error.message}"))
+                    }
+                },
+            )
+        }
+    }
+
+    fun exportRouteGpx(uri: Uri, route: SavedRoute) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val xml = GpxCodec.export(route)
+                    getApplication<Application>().contentResolver.openOutputStream(uri)?.use { stream ->
+                        stream.write(xml.toByteArray(Charsets.UTF_8))
+                    } ?: error("Unable to open output stream")
+                }
+            }
+            mutableState.update {
+                it.copy(
+                    message = if (result.isSuccess) {
+                        localized("GPX 导出成功", "GPX exported")
+                    } else {
+                        localized("GPX 导出失败：${result.exceptionOrNull()?.message}", "GPX export failed: ${result.exceptionOrNull()?.message}")
+                    },
+                )
+            }
+        }
+    }
+
     fun consumeMessage() = mutableState.update { it.copy(message = null) }
+
+    fun checkForUpdates() {
+        if (mutableState.value.updateState is UpdateCheckState.Checking) return
+        val currentVersion = BuildConfig.VERSION_NAME
+        mutableState.update { it.copy(updateState = UpdateCheckState.Checking) }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { UpdateChecker.checkLatest(currentVersion) }
+            result.fold(
+                onSuccess = { (hasUpdate, release) ->
+                    mutableState.update {
+                        if (hasUpdate && release != null) {
+                            it.copy(updateState = UpdateCheckState.UpdateAvailable(currentVersion, release))
+                        } else {
+                            it.copy(
+                                updateState = UpdateCheckState.UpToDate(currentVersion, release?.tagName),
+                                message = localized("当前已是最新版本", "Already up to date"),
+                            )
+                        }
+                    }
+                },
+                onFailure = { error ->
+                    val detail = error.message ?: localized("网络错误", "Network error")
+                    mutableState.update {
+                        it.copy(
+                            updateState = UpdateCheckState.Error(detail),
+                            message = localized("检查更新失败：$detail", "Update check failed: $detail"),
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    fun dismissUpdateState() = mutableState.update { it.copy(updateState = UpdateCheckState.Idle) }
 
     private fun updateProfileSettings(transform: (AtlasUiState) -> AtlasUiState) {
         mutableState.update(transform)
         val current = mutableState.value
+        persistSimulationPreferences(current)
         if (current.mode == SimulationMode.ROUTE && current.routePaused) {
             startService(LocationSimulationService.ACTION_ROUTE_PROFILE_UPDATE, current.profile())
         }
+        if (current.appRules.any { it.enabled }) {
+            syncAppRulesIfRoot()
+        }
+    }
+
+    private fun persistSimulationPreferences(state: AtlasUiState) {
+        preferences.edit()
+            .putFloat("speed", state.speed.toFloat())
+            .putFloat("altitude", state.altitude.toFloat())
+            .putFloat("accuracy", state.accuracy)
+            .putBoolean("natural_variation", state.naturalVariationEnabled)
+            .putFloat("jitter", state.jitter)
+            .putBoolean("rewrite_network", state.rewriteNetworkSources)
+            .putBoolean("block_wifi", state.blockWifiSignals)
+            .putBoolean("block_cell", state.blockCellSignals)
+            .putBoolean("forge_gnss", state.forgeGnssStatus)
+            .putInt("satellites", state.satelliteCount)
+            .putBoolean("synthesize_steps", state.synthesizeSteps)
+            .putFloat("cadence", state.cadenceStepsPerMinute)
+            .putInt("route_update_interval", state.routeUpdateIntervalMillis)
+            .putString("route_behavior", state.routeBehavior.name)
+            .putString("coord_offset_mode", state.coordOffsetMode.name)
+            .apply()
     }
 
     private fun cadenceForPace(paceMinutesPerKilometer: Double): Float =
@@ -248,8 +618,16 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
             val result = withContext(Dispatchers.IO) { OpenStreetMapSearch.search(query) }
             mutableState.update {
                 result.fold(
-                    onSuccess = { points -> it.copy(searching = false, searchResults = points, message = if (points.isEmpty()) localized("没有找到地点", "No places found") else null) },
-                    onFailure = { error -> it.copy(searching = false, message = error.message ?: localized("搜索失败", "Search failed")) },
+                    onSuccess = { points ->
+                        it.copy(
+                            searching = false,
+                            searchResults = points,
+                            message = if (points.isEmpty()) localized("没有找到地点", "No places found") else null,
+                        )
+                    },
+                    onFailure = { error ->
+                        it.copy(searching = false, message = error.message ?: localized("搜索失败", "Search failed"))
+                    },
                 )
             }
         }
@@ -270,7 +648,11 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     mode = SimulationMode.FIXED,
                     history = repository.history(),
-                    message = if (profile.altitudeMeters == current.altitude) localized("固定位置已启动（使用海拔回退值）", "Fixed location started (using fallback elevation)") else localized("固定位置已启动", "Fixed location started"),
+                    message = if (profile.altitudeMeters == current.altitude) {
+                        localized("固定位置已启动（使用海拔回退值）", "Fixed location started (using fallback elevation)")
+                    } else {
+                        localized("固定位置已启动", "Fixed location started")
+                    },
                 )
             }
         }
@@ -279,13 +661,24 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
     fun startRoute() {
         val current = mutableState.value
         if (current.rootAvailable != true || current.routeDraft.size < 2) {
-            mutableState.update { it.copy(message = if (current.rootAvailable != true) localized("未获得 Root 权限", "Root access is unavailable") else localized("路线至少需要两个点", "A route needs at least two points")) }
+            mutableState.update {
+                it.copy(
+                    message = if (current.rootAvailable != true) {
+                        localized("未获得 Root 权限", "Root access is unavailable")
+                    } else {
+                        localized("路线至少需要两个点", "A route needs at least two points")
+                    },
+                )
+            }
             return
         }
         mutableState.update { it.copy(message = localized("正在获取路线地形", "Fetching route terrain")) }
         viewModelScope.launch {
             val altitudes = current.routeAltitudes()
-            val route = SavedRoute(name = "路线 ${DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date())}", points = current.routeDraft)
+            val route = SavedRoute(
+                name = "路线 ${DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date())}",
+                points = current.routeDraft,
+            )
             repository.saveRoute(route)
             startService(
                 LocationSimulationService.ACTION_ROUTE,
@@ -295,7 +688,13 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
                 false,
                 altitudes,
             )
-            mutableState.update { it.copy(mode = SimulationMode.ROUTE, savedRoutes = repository.routes(), message = localized("路线模拟已启动", "Route simulation started")) }
+            mutableState.update {
+                it.copy(
+                    mode = SimulationMode.ROUTE,
+                    savedRoutes = repository.routes(),
+                    message = localized("路线模拟已启动", "Route simulation started"),
+                )
+            }
         }
     }
 
@@ -316,7 +715,7 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
         if (current.mode == SimulationMode.ROUTE) {
             getApplication<Application>().startService(
                 Intent(getApplication(), LocationSimulationService::class.java)
-                    .setAction(LocationSimulationService.ACTION_OVERLAY_SHOW)
+                    .setAction(LocationSimulationService.ACTION_OVERLAY_SHOW),
             )
             return
         }
@@ -324,7 +723,7 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
             mutableState.update { it.copy(message = localized("请先添加两个路线点", "Add two route points first")) }
             return
         }
-        mutableState.update { it.copy(message = "正在获取路线地形") }
+        mutableState.update { it.copy(message = localized("正在获取路线地形", "Fetching route terrain")) }
         viewModelScope.launch {
             val altitudes = current.routeAltitudes()
             startService(
@@ -375,9 +774,9 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
 
     fun stop() {
         mutableState.update { it.copy(mode = SimulationMode.STOPPED, message = localized("正在恢复真实定位", "Restoring real location")) }
+        sendServiceAction(LocationSimulationService.ACTION_STOP)
         viewModelScope.launch {
             RootBridge.disable()
-            getApplication<Application>().stopService(Intent(getApplication(), LocationSimulationService::class.java))
             mutableState.update { it.copy(message = localized("虚拟定位已停止", "Mock location stopped")) }
         }
     }
@@ -398,6 +797,7 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
         cadenceStepsPerMinute = cadenceStepsPerMinute,
         routeUpdateIntervalMillis = routeUpdateIntervalMillis,
         loggingEnabled = loggingEnabled,
+        coordOffsetMode = coordOffsetMode,
     )
 
     private suspend fun AtlasUiState.profileWithTerrainAltitude(): MockProfile = profile().copy(
@@ -437,6 +837,7 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
             .putExtra(LocationSimulationService.EXTRA_CADENCE, profile.cadenceStepsPerMinute)
             .putExtra(LocationSimulationService.EXTRA_ROUTE_UPDATE_INTERVAL, profile.routeUpdateIntervalMillis)
             .putExtra(LocationSimulationService.EXTRA_LOGGING, profile.loggingEnabled)
+            .putExtra(LocationSimulationService.EXTRA_COORD_OFFSET, profile.coordOffsetMode.wireValue)
             .putExtra(LocationSimulationService.EXTRA_LOOP, loop)
             .putExtra(LocationSimulationService.EXTRA_ROUTE_OVERLAY, routeOverlay)
             .putExtra(LocationSimulationService.EXTRA_LATITUDES, route.map { it.latitude }.toDoubleArray())
