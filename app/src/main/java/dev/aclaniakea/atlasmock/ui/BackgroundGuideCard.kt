@@ -85,22 +85,22 @@ internal fun BackgroundGuideCard(
                 actionText = t("设置", "Grant"),
                 onAction = { openOverlayPermission(context) },
             )
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedButton(
                     onClick = { openOemBackgroundSettings(context) },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
                     Icon(Icons.Outlined.Tune, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(t("耗电与自启动", "OEM power"), maxLines = 1)
+                    Text(t("耗电与自启动设置", "OEM power & auto-launch"))
                 }
                 FilledTonalButton(
                     onClick = { showWizard = true },
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier.fillMaxWidth(),
                 ) {
                     Icon(Icons.Outlined.Lock, null, Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(t("锁定向导", "Keep-alive guide"), maxLines = 1)
+                    Text(t("后台保活与锁定向导", "Background & lock guide"))
                 }
             }
         }

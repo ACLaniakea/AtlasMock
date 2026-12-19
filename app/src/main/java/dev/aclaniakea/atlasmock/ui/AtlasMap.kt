@@ -11,6 +11,7 @@ import android.graphics.drawable.BitmapDrawable
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.location.LocationRequest
 import android.os.Build
 import android.os.CancellationSignal
 import android.os.Looper
@@ -48,6 +49,7 @@ import androidx.core.content.ContextCompat
 import dev.aclaniakea.atlasmock.model.MapPoint
 import dev.aclaniakea.atlasmock.model.MapStyle
 import dev.aclaniakea.atlasmock.util.AppLanguageResolver
+import dev.aclaniakea.atlasmock.util.IpLocationLookup
 import org.osmdroid.tileprovider.tilesource.OnlineTileSourceBase
 import org.osmdroid.tileprovider.tilesource.TileSourceFactory
 import org.osmdroid.util.GeoPoint
@@ -57,6 +59,7 @@ import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polyline
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.concurrent.thread
 import kotlin.math.hypot
 
 @Composable
@@ -91,14 +94,14 @@ fun AtlasMap(
     var lastOverlayKey by remember { mutableStateOf<Any?>(null) }
     var realLocation by remember { mutableStateOf<Location?>(null) }
     var locating by remember { mutableStateOf(false) }
-    var activeCancellation by remember { mutableStateOf<CancellationSignal?>(null) }
+    var activeCancel by remember { mutableStateOf<(() -> Unit)?>(null) }
 
     LaunchedEffect(Unit) { realLocation = latestKnownLocation(context) }
 
     fun triggerLocate() {
         val map = mapView ?: return
-        activeCancellation?.cancel()
-        activeCancellation = centerOnDevice(
+        activeCancel?.invoke()
+        activeCancel = centerOnDevice(
             context = context,
             map = map,
             onLocatingChanged = { locating = it },
@@ -248,8 +251,8 @@ fun AtlasMap(
     DisposableEffect(Unit) {
         mapView?.onResume()
         onDispose {
-            activeCancellation?.cancel()
-            activeCancellation = null
+            activeCancel?.invoke()
+            activeCancel = null
             mapView?.onPause()
             mapView?.onDetach()
         }
@@ -324,7 +327,7 @@ private fun centerOnDevice(
     map: MapView,
     onLocatingChanged: (Boolean) -> Unit,
     onLocation: (Location) -> Unit,
-): CancellationSignal? {
+): (() -> Unit)? {
     val manager = context.getSystemService(LocationManager::class.java) ?: return null
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && !runCatching { manager.isLocationEnabled }.getOrDefault(true)) {
         Toast.makeText(
@@ -348,9 +351,10 @@ private fun centerOnDevice(
     var bestLocation: Location? = null
     val movedOnce = AtomicBoolean(false)
     val finished = AtomicBoolean(false)
+    val cancelled = AtomicBoolean(false)
 
     fun applyLocation(location: Location) {
-        if (isAtlasMockLocation(location)) return
+        if (cancelled.get() || isAtlasMockLocation(location)) return
         val currentBest = bestLocation
         val shouldApply = currentBest == null ||
             !movedOnce.get() ||
@@ -364,68 +368,108 @@ private fun centerOnDevice(
 
     fallback?.let(::applyLocation)
 
+    fun tryIpFallback() {
+        if (cancelled.get() || movedOnce.get()) {
+            onLocatingChanged(false)
+            return
+        }
+        thread(name = "AtlasMock-IpLocate", isDaemon = true) {
+            val result = IpLocationLookup.lookup()
+            map.post {
+                onLocatingChanged(false)
+                if (cancelled.get() || movedOnce.get()) return@post
+                result.fold(
+                    onSuccess = { (lat, lon) ->
+                        val ipLocation = Location("ip").apply {
+                            latitude = lat
+                            longitude = lon
+                            accuracy = 2500f
+                            time = System.currentTimeMillis()
+                        }
+                        applyLocation(ipLocation)
+                        Toast.makeText(
+                            context,
+                            AppLanguageResolver.text(
+                                context,
+                                "室内无 GPS/网络定位信号，已按 IP 粗略定位",
+                                "No GPS/network fix indoors; centered via approximate IP location",
+                            ),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    },
+                    onFailure = {
+                        Toast.makeText(
+                            context,
+                            AppLanguageResolver.text(
+                                context,
+                                "暂时无法获取当前真实位置，请检查定位开关或网络",
+                                "Could not determine real location; check location settings or network",
+                            ),
+                            Toast.LENGTH_SHORT,
+                        ).show()
+                    },
+                )
+            }
+        }
+    }
+
     val candidateProviders = supportedProviders(manager, includePassive = false)
         .filter { provider -> hasFineLocation || provider != LocationManager.GPS_PROVIDER }
         .filter { provider -> runCatching { manager.isProviderEnabled(provider) }.getOrDefault(false) }
 
     if (candidateProviders.isEmpty()) {
         if (!movedOnce.get()) {
-            Toast.makeText(
-                context,
-                AppLanguageResolver.text(
-                    context,
-                    "暂时无法获取当前真实位置，请检查定位开关或网络",
-                    "Could not determine real location; check location settings or network",
-                ),
-                Toast.LENGTH_SHORT,
-            ).show()
+            onLocatingChanged(true)
+            tryIpFallback()
         }
-        return null
+        return { cancelled.set(true); onLocatingChanged(false) }
     }
 
-    val cancellation = CancellationSignal()
+    // Use a dedicated CancellationSignal per provider so listeners do not overwrite each other.
+    val signals = candidateProviders.map { CancellationSignal() }
     val remaining = AtomicInteger(candidateProviders.size)
 
-    fun finishAll() {
+    fun cancelAllSignals() {
+        signals.forEach { signal -> runCatching { signal.cancel() } }
+    }
+
+    lateinit var timeoutRunnable: Runnable
+
+    fun finishProviders() {
         if (!finished.compareAndSet(false, true)) return
-        onLocatingChanged(false)
-        if (!movedOnce.get()) {
-            map.post {
-                Toast.makeText(
-                    context,
-                    AppLanguageResolver.text(
-                        context,
-                        "暂时无法获取当前真实位置，请检查定位开关或网络",
-                        "Could not determine real location; check location settings or network",
-                    ),
-                    Toast.LENGTH_SHORT,
-                ).show()
-            }
+        map.removeCallbacks(timeoutRunnable)
+        cancelAllSignals()
+        if (!movedOnce.get() && !cancelled.get()) {
+            tryIpFallback()
+        } else {
+            onLocatingChanged(false)
         }
     }
 
     onLocatingChanged(true)
-    val timeoutRunnable = Runnable {
-        cancellation.cancel()
-        finishAll()
-    }
-    map.postDelayed(timeoutRunnable, 10_000L)
+    timeoutRunnable = Runnable { finishProviders() }
+    map.postDelayed(timeoutRunnable, 6_000L)
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        candidateProviders.forEach { provider ->
+        candidateProviders.forEachIndexed { index, provider ->
+            val signal = signals[index]
             try {
-                manager.getCurrentLocation(provider, cancellation, context.mainExecutor) { location ->
-                    if (location != null) applyLocation(location)
-                    if (remaining.decrementAndGet() <= 0) {
-                        map.removeCallbacks(timeoutRunnable)
-                        finishAll()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val request = LocationRequest.Builder(0L)
+                        .setQuality(LocationRequest.QUALITY_HIGH_ACCURACY)
+                        .build()
+                    manager.getCurrentLocation(provider, request, signal, context.mainExecutor) { location ->
+                        if (location != null) applyLocation(location)
+                        if (remaining.decrementAndGet() <= 0) finishProviders()
+                    }
+                } else {
+                    manager.getCurrentLocation(provider, signal, context.mainExecutor) { location ->
+                        if (location != null) applyLocation(location)
+                        if (remaining.decrementAndGet() <= 0) finishProviders()
                     }
                 }
             } catch (_: Throwable) {
-                if (remaining.decrementAndGet() <= 0) {
-                    map.removeCallbacks(timeoutRunnable)
-                    finishAll()
-                }
+                if (remaining.decrementAndGet() <= 0) finishProviders()
             }
         }
     } else {
@@ -437,24 +481,23 @@ private fun centerOnDevice(
                     object : LocationListener {
                         override fun onLocationChanged(location: Location) {
                             applyLocation(location)
-                            if (remaining.decrementAndGet() <= 0) {
-                                map.removeCallbacks(timeoutRunnable)
-                                finishAll()
-                            }
+                            if (remaining.decrementAndGet() <= 0) finishProviders()
                         }
                     },
                     Looper.getMainLooper(),
                 )
             } catch (_: Throwable) {
-                if (remaining.decrementAndGet() <= 0) {
-                    map.removeCallbacks(timeoutRunnable)
-                    finishAll()
-                }
+                if (remaining.decrementAndGet() <= 0) finishProviders()
             }
         }
     }
 
-    return cancellation
+    return {
+        cancelled.set(true)
+        map.removeCallbacks(timeoutRunnable)
+        cancelAllSignals()
+        onLocatingChanged(false)
+    }
 }
 
 private fun latestKnownLocation(context: Context): Location? {
