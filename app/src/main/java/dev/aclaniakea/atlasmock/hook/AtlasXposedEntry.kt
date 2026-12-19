@@ -29,6 +29,9 @@ class AtlasXposedEntry : IXposedHookLoadPackage {
             safeInstall("phoneCell", packageName) { RadioEnvironmentHook.installPhoneService(param.classLoader) }
             return
         }
+        // Packages like com.android.location.fused share the system_server process; avoid
+        // duplicating client hooks or spawning an extra AtlasMock-Location thread inside system_server.
+        if (param.processName == "system") return
         safeInstall("clientLocation", packageName) { installClientHooks(param.classLoader, packageName) }
         safeInstall("syntheticDelivery", packageName) { SyntheticLocationDeliveryHook.install(param.classLoader, packageName) }
         safeInstall("radioEnvironment", packageName) { RadioEnvironmentHook.install(param.classLoader, packageName) }
