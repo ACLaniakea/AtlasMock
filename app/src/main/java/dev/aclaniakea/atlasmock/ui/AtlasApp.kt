@@ -28,6 +28,8 @@ import androidx.compose.material.icons.outlined.Edit
 import androidx.compose.material.icons.outlined.FileDownload
 import androidx.compose.material.icons.outlined.FileUpload
 import androidx.compose.material.icons.outlined.History
+import android.view.WindowManager
+import androidx.compose.material.icons.outlined.Lock
 import androidx.compose.material.icons.outlined.Map
 import androidx.compose.material.icons.outlined.Place
 import androidx.compose.material.icons.outlined.Route
@@ -105,7 +107,15 @@ private fun tr(chinese: String, english: String): String = if (LocalEnglish.curr
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun AtlasApp(viewModel: AtlasViewModel) {
+fun AtlasApp(
+    viewModel: AtlasViewModel,
+    onRequestBiometricAuth: (
+        title: String,
+        subtitle: String,
+        onSuccess: () -> Unit,
+        onError: (String) -> Unit,
+    ) -> Unit = { _, _, onSuccess, _ -> onSuccess() },
+) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     val configuration = LocalConfiguration.current
     val english = when (state.language) {
@@ -134,6 +144,11 @@ fun AtlasApp(viewModel: AtlasViewModel) {
             isAppearanceLightStatusBars = !darkTheme
             isAppearanceLightNavigationBars = !darkTheme
         }
+        if (state.security.blockScreenshots) {
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
     }
 
     CompositionLocalProvider(LocalEnglish provides english) {
@@ -144,6 +159,19 @@ fun AtlasApp(viewModel: AtlasViewModel) {
             Destination(tr("设置", "Settings"), Icons.Outlined.Settings),
         )
         AtlasTheme(monetEnabled = state.monetEnabled, themeMode = state.themeMode) {
+            if (state.security.isLocked) {
+                BiometricLockScreen(
+                    english = english,
+                    onRequestUnlock = {
+                        onRequestBiometricAuth(
+                            if (english) "Unlock Atlas Mock" else "解锁 Atlas Mock",
+                            if (english) "Verify identity to continue" else "验证身份以继续使用",
+                            viewModel::unlockApp,
+                            { },
+                        )
+                    },
+                )
+            } else {
             Scaffold(
             containerColor = MaterialTheme.colorScheme.surface,
             contentColor = MaterialTheme.colorScheme.onSurface,
@@ -191,8 +219,52 @@ fun AtlasApp(viewModel: AtlasViewModel) {
                         },
                         modifier = Modifier.padding(padding),
                     )
-                    else -> SettingsPage(state, viewModel, Modifier.padding(padding))
+                    else -> SettingsPage(state, viewModel, onRequestBiometricAuth, Modifier.padding(padding))
                 }
+            }
+            }
+        }
+    }
+}
+
+@Composable
+private fun BiometricLockScreen(
+    english: Boolean,
+    onRequestUnlock: () -> Unit,
+) {
+    LaunchedEffect(Unit) {
+        onRequestUnlock()
+    }
+    Surface(
+        modifier = Modifier.fillMaxSize(),
+        color = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize().padding(32.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Icon(
+                Icons.Outlined.Lock,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.primary,
+                modifier = Modifier.height(56.dp).width(56.dp),
+            )
+            Spacer(Modifier.height(16.dp))
+            Text(
+                if (english) "Atlas Mock is locked" else "Atlas Mock 已锁定",
+                style = MaterialTheme.typography.headlineSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(Modifier.height(8.dp))
+            Text(
+                if (english) "Authenticate with biometrics or screen lock to access your data" else "请使用指纹、面部或锁屏密码解锁应用",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(24.dp))
+            Button(onClick = onRequestUnlock) {
+                Text(if (english) "Unlock now" else "立即解锁")
             }
         }
     }
@@ -672,7 +744,12 @@ private fun SimulationModeCard(state: AtlasUiState, viewModel: AtlasViewModel) {
 }
 
 @Composable
-private fun SettingsPage(state: AtlasUiState, viewModel: AtlasViewModel, modifier: Modifier = Modifier) {
+private fun SettingsPage(
+    state: AtlasUiState,
+    viewModel: AtlasViewModel,
+    onRequestBiometricAuth: (String, String, () -> Unit, (String) -> Unit) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val context = LocalContext.current
     val parametersEditable = state.mode == SimulationMode.STOPPED || (state.mode == SimulationMode.ROUTE && state.routePaused)
     Column(modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(16.dp)) {
@@ -827,6 +904,13 @@ private fun SettingsPage(state: AtlasUiState, viewModel: AtlasViewModel, modifie
                 )
             }
         }
+        WebDavCard(state = state, viewModel = viewModel, english = LocalEnglish.current)
+        SecurityCard(
+            state = state,
+            viewModel = viewModel,
+            english = LocalEnglish.current,
+            onRequestBiometricAuth = onRequestBiometricAuth,
+        )
         BackgroundGuideCard(state = state, english = LocalEnglish.current)
         AboutCard(state = state, viewModel = viewModel, english = LocalEnglish.current)
         Text("地图：OpenStreetMap · 搜索：Nominatim · 地形：Copernicus DEM / Open-Meteo", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)

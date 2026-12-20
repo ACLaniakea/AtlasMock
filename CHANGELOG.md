@@ -10,6 +10,25 @@ AtlasMock follows Semantic Versioning (`vX.Y.Z`) with monotonically increasing A
 
 ---
 
+## Unreleased / 开发中（`1.8.1-beta.2`, `versionCode 33`）
+
+> 提示：为放缓版本号增长节奏，本阶段改动先合并在 `1.8.1-beta.2` 开发构建并直接提交到 `main`，待实机集中验证后再统一打正式版标签。
+
+### Added / 新增
+- **WebDAV cloud sync with optional E2EE / WebDAV 云同步与可选端到端加密**：
+  - Syncs `history`, `routes`, `appRules`, and app/Hook/theme `settings` (excluding WebDAV credentials and runtime properties) via `OkHttp 4.12.0` (`WebDavClient`, `WebDavSyncManager`, `SyncSnapshotCodec`, `WebDavCard`).
+  - Supports presets (`坚果云` / `Nextcloud` / `自定义`), connection test with auto `MKCOL`, manual upload/restore with **Smart Merge** vs **Overwrite Local** preview dialog, and optional 5-second debounced auto-upload after edits.
+  - Enforces HTTPS by default with an opt-in **Allow LAN HTTP** switch strictly restricted to RFC1918 / loopback / link-local / `.local` / `.lan` / single-label hosts.
+  - Optional sync passphrase encrypts cloud backups with `PBKDF2WithHmacSHA256` (120,000 iterations) + `AES-256-GCM` (`SyncCrypto`, envelope `atlasmock-e2ee-v1`), including one-tap random passphrase generation and copy.
+- **Local Keystore encrypted storage / 本机 Keystore 加密存储**：
+  - Encrypts `atlas_mock_data` (`history`, `routes`, `app_rules`) and stored WebDAV password/passphrase at rest using an Android Keystore `AES-256-GCM` key (`LocalCryptoVault`, `enc:v1:` prefix) with seamless automatic migration from legacy plaintext preferences.
+  - Sets `android:allowBackup="false"` in `AndroidManifest.xml`.
+- **Biometric app lock & privacy controls / 生物识别应用锁与隐私保护**：
+  - Adds `BiometricPrompt` lock screen supporting `BIOMETRIC_STRONG | BIOMETRIC_WEAK | DEVICE_CREDENTIAL`, configurable auto-lock delay (`立即` / `1 分钟` / `5 分钟`), biometric verification required before toggling the lock, and optional `FLAG_SECURE` screenshot/recents blocking (`SecurityCard`, `BiometricAuthHelper`, `SecurityPreferences`).
+- **Unit tests / 单元测试**：Added `SyncCryptoTest`, `SyncSnapshotCodecTest`, and `WebDavClientTest`.
+
+---
+
 ## v1.8.1-beta.1 — 2026-12-20 (Pre-release / 测试版, `versionCode 32`)
 
 ### Added / 新增

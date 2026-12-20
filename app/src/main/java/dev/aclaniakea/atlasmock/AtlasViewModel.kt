@@ -5,7 +5,9 @@ import android.content.Intent
 import android.content.pm.ApplicationInfo
 import android.graphics.drawable.Drawable
 import android.net.Uri
+import android.os.Build
 import android.os.PowerManager
+import android.os.SystemClock
 import android.provider.Settings as AndroidSettings
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
@@ -28,14 +30,27 @@ import dev.aclaniakea.atlasmock.model.SimulationMode
 import dev.aclaniakea.atlasmock.model.ThemeMode
 import dev.aclaniakea.atlasmock.root.RootBridge
 import dev.aclaniakea.atlasmock.route.GpxCodec
+import dev.aclaniakea.atlasmock.security.BiometricAuthHelper
+import dev.aclaniakea.atlasmock.security.LocalCryptoVault
+import dev.aclaniakea.atlasmock.security.SecurityPreferences
+import dev.aclaniakea.atlasmock.security.SyncCryptoException
 import dev.aclaniakea.atlasmock.service.LocationSimulationService
 import dev.aclaniakea.atlasmock.service.SimulationRuntime
+import dev.aclaniakea.atlasmock.sync.RemotePreview
+import dev.aclaniakea.atlasmock.sync.RestoreMode
+import dev.aclaniakea.atlasmock.sync.SyncSnapshot
+import dev.aclaniakea.atlasmock.sync.SyncSnapshotCodec
+import dev.aclaniakea.atlasmock.sync.SyncedSettings
+import dev.aclaniakea.atlasmock.sync.WebDavConfig
+import dev.aclaniakea.atlasmock.sync.WebDavConfigStore
+import dev.aclaniakea.atlasmock.sync.WebDavSyncManager
 import dev.aclaniakea.atlasmock.util.AppLanguageResolver
 import dev.aclaniakea.atlasmock.util.CoordinateOffsetMode
 import dev.aclaniakea.atlasmock.util.UpdateCheckState
 import dev.aclaniakea.atlasmock.util.UpdateChecker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -50,6 +65,24 @@ data class InstalledAppInfo(
     val label: String,
     val isSystem: Boolean,
     val icon: Drawable?,
+)
+
+sealed interface WebDavSyncStatus {
+    data object Idle : WebDavSyncStatus
+    data class Busy(val label: String) : WebDavSyncStatus
+    data class Success(val detail: String) : WebDavSyncStatus
+    data class Error(val detail: String) : WebDavSyncStatus
+}
+
+data class SecurityUiState(
+    val localEncryptionEnabled: Boolean = true,
+    val dataEncryptedOnDisk: Boolean = false,
+    val keystoreAvailable: Boolean = true,
+    val biometricAvailable: Boolean = false,
+    val biometricLockEnabled: Boolean = false,
+    val lockTimeoutSeconds: Int = 60,
+    val blockScreenshots: Boolean = false,
+    val isLocked: Boolean = false,
 )
 
 data class AtlasUiState(
@@ -94,11 +127,17 @@ data class AtlasUiState(
     val loadingApps: Boolean = false,
     val pickingForPackage: String? = null,
     val updateState: UpdateCheckState = UpdateCheckState.Idle,
+    val webDavConfig: WebDavConfig = WebDavConfig(),
+    val webDavStatus: WebDavSyncStatus = WebDavSyncStatus.Idle,
+    val pendingRemotePreview: RemotePreview? = null,
+    val security: SecurityUiState = SecurityUiState(),
     val message: String? = null,
 )
 
 class AtlasViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = LocalRepository(application)
+    private val securityPreferences = SecurityPreferences(application)
+    private val webDavStore = WebDavConfigStore(application)
     private val preferences = application.getSharedPreferences("atlas_mock_preferences", Application.MODE_PRIVATE)
     private val mutableState = MutableStateFlow(
         AtlasUiState(
@@ -136,14 +175,35 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
             language = runCatching {
                 AppLanguage.valueOf(preferences.getString("language", AppLanguage.SYSTEM.name)!!)
             }.getOrDefault(AppLanguage.SYSTEM),
+            webDavConfig = webDavStore.load(),
+            security = SecurityUiState(
+                localEncryptionEnabled = securityPreferences.localEncryptionEnabled,
+                dataEncryptedOnDisk = repository.isDataEncryptedOnDisk(),
+                keystoreAvailable = LocalCryptoVault.isKeystoreAvailable(),
+                biometricAvailable = BiometricAuthHelper.canAuthenticate(application),
+                biometricLockEnabled = securityPreferences.biometricLockEnabled,
+                lockTimeoutSeconds = securityPreferences.lockTimeoutSeconds,
+                blockScreenshots = securityPreferences.blockScreenshots,
+                isLocked = securityPreferences.biometricLockEnabled && BiometricAuthHelper.canAuthenticate(application),
+            ),
         ),
     )
     val state: StateFlow<AtlasUiState> = mutableState.asStateFlow()
     private var environmentRefreshJob: Job? = null
+    private var autoUploadJob: Job? = null
+    private var suppressAutoUpload = false
     private var initialAppRulesSynced = false
 
     init {
         refreshEnvironment(restoreSimulation = true)
+        if (securityPreferences.localEncryptionEnabled) {
+            viewModelScope.launch {
+                val encrypted = withContext(Dispatchers.IO) {
+                    repository.rewriteStorageEncryption(true)
+                }
+                mutableState.update { it.copy(security = it.security.copy(dataEncryptedOnDisk = encrypted)) }
+            }
+        }
         viewModelScope.launch {
             SimulationRuntime.mode.collect { mode -> mutableState.update { it.copy(mode = mode) } }
         }
@@ -174,6 +234,7 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
         if (normalized.isEmpty()) return
         repository.addHistory(current.selectedPoint.copy(name = normalized))
         mutableState.update { it.copy(history = repository.history(), message = localized("位置已保存", "Location saved")) }
+        scheduleAutoUpload()
     }
 
     fun saveRoute(name: String) {
@@ -182,6 +243,7 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
         if (normalized.isEmpty() || current.routeDraft.size < 2) return
         repository.saveRoute(SavedRoute(name = normalized, points = current.routeDraft))
         mutableState.update { it.copy(savedRoutes = repository.routes(), message = localized("路线已保存", "Route saved")) }
+        scheduleAutoUpload()
     }
 
     fun setSpeed(value: Double) = updateProfileSettings { state ->
@@ -217,6 +279,7 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
     fun setOverlayStartCollapsed(value: Boolean) {
         preferences.edit().putBoolean("overlay_start_collapsed", value).apply()
         mutableState.update { it.copy(overlayStartCollapsed = value) }
+        scheduleAutoUpload()
     }
 
     fun setFitnessPace(value: Double) = updateProfileSettings { state ->
@@ -253,27 +316,32 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
     fun setMonetEnabled(value: Boolean) {
         preferences.edit().putBoolean("monet_enabled", value).apply()
         mutableState.update { it.copy(monetEnabled = value) }
+        scheduleAutoUpload()
     }
 
     fun setThemeMode(value: ThemeMode) {
         preferences.edit().putString("theme_mode", value.name).apply()
         mutableState.update { it.copy(themeMode = value) }
+        scheduleAutoUpload()
     }
 
     fun setMapStyle(value: MapStyle) {
         preferences.edit().putString("map_style", value.name).apply()
         mutableState.update { it.copy(mapStyle = value) }
+        scheduleAutoUpload()
     }
 
     fun setLanguage(value: AppLanguage) {
         preferences.edit().putString("language", value.name).apply()
         mutableState.update { it.copy(language = value) }
+        scheduleAutoUpload()
     }
 
     fun setLogging(value: Boolean) {
         preferences.edit().putBoolean("logging", value).apply()
         mutableState.update { it.copy(loggingEnabled = value) }
         viewModelScope.launch { RootBridge.setLogging(value) }
+        scheduleAutoUpload()
     }
 
     fun setRouteLoop(value: Boolean) = mutableState.update { it.copy(routeLoop = value) }
@@ -289,6 +357,10 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 ignoringBatteryOptimizations = ignoringBattery,
                 overlayPermissionGranted = overlayGranted,
+                security = it.security.copy(
+                    biometricAvailable = BiometricAuthHelper.canAuthenticate(context),
+                    dataEncryptedOnDisk = repository.isDataEncryptedOnDisk(),
+                ),
             )
         }
         if (environmentRefreshJob?.isActive == true) return
@@ -372,6 +444,7 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         syncAppRulesIfRoot()
+        scheduleAutoUpload()
     }
 
     fun toggleAppRule(packageName: String, enabled: Boolean) {
@@ -379,6 +452,7 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
         repository.saveAppRule(rule.copy(enabled = enabled))
         mutableState.update { it.copy(appRules = repository.appRules()) }
         syncAppRulesIfRoot()
+        scheduleAutoUpload()
     }
 
     fun deleteAppRule(packageName: String) {
@@ -390,6 +464,7 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         syncAppRulesIfRoot()
+        scheduleAutoUpload()
     }
 
     fun openAppOverlay(packageName: String) {
@@ -461,6 +536,7 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
             )
         }
         syncAppRulesIfRoot()
+        scheduleAutoUpload()
     }
 
     private fun syncAppRulesIfRoot() {
@@ -504,6 +580,7 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
                                 message = localized("已导入 ${points.size} 个 GPX 路线点", "Imported ${points.size} GPX points"),
                             )
                         }
+                        scheduleAutoUpload()
                     }
                 },
                 onFailure = { error ->
@@ -573,6 +650,325 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
 
     fun dismissUpdateState() = mutableState.update { it.copy(updateState = UpdateCheckState.Idle) }
 
+    // ==================== WEBDAV CLOUD SYNC ====================
+
+    fun saveWebDavConfig(config: WebDavConfig) {
+        webDavStore.save(config)
+        mutableState.update { it.copy(webDavConfig = config) }
+    }
+
+    fun testWebDavConnection(config: WebDavConfig) {
+        if (mutableState.value.webDavStatus is WebDavSyncStatus.Busy) return
+        saveWebDavConfig(config)
+        mutableState.update {
+            it.copy(webDavStatus = WebDavSyncStatus.Busy(localized("正在测试连接…", "Testing connection…")))
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { WebDavSyncManager.testConnection(config) }
+            result.fold(
+                onSuccess = { hasBackup ->
+                    val detail = if (hasBackup) {
+                        localized("连接成功，已检测到云端备份", "Connected; existing backup found")
+                    } else {
+                        localized("连接成功，目录已就绪（暂无备份）", "Connected; remote folder ready (no backup yet)")
+                    }
+                    mutableState.update { it.copy(webDavStatus = WebDavSyncStatus.Success(detail), message = detail) }
+                },
+                onFailure = { error ->
+                    val detail = error.message ?: localized("连接失败", "Connection failed")
+                    mutableState.update {
+                        it.copy(
+                            webDavStatus = WebDavSyncStatus.Error(detail),
+                            message = localized("WebDAV 连接失败：$detail", "WebDAV connection failed: $detail"),
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    fun uploadToWebDav(config: WebDavConfig) {
+        if (mutableState.value.webDavStatus is WebDavSyncStatus.Busy) return
+        saveWebDavConfig(config)
+        performUpload(config, silent = false)
+    }
+
+    private fun performUpload(config: WebDavConfig, silent: Boolean) {
+        val snapshot = buildLocalSnapshot(mutableState.value)
+        mutableState.update {
+            it.copy(webDavStatus = WebDavSyncStatus.Busy(localized("正在上传备份…", "Uploading backup…")))
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { WebDavSyncManager.upload(config, snapshot) }
+            result.fold(
+                onSuccess = { encrypted ->
+                    val now = System.currentTimeMillis()
+                    val summary = localized(
+                        "已上传 ${snapshot.history.size} 点 / ${snapshot.routes.size} 路线 / ${snapshot.appRules.size} 规则" +
+                            if (encrypted) "（E2EE）" else "",
+                        "Uploaded ${snapshot.history.size} pts / ${snapshot.routes.size} routes / ${snapshot.appRules.size} rules" +
+                            if (encrypted) " (E2EE)" else "",
+                    )
+                    webDavStore.updateLastSync(now, summary)
+                    mutableState.update { current ->
+                        current.copy(
+                            webDavConfig = current.webDavConfig.copy(lastSyncAt = now, lastSyncSummary = summary),
+                            webDavStatus = WebDavSyncStatus.Success(summary),
+                            message = if (silent) current.message else summary,
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    val detail = error.message ?: localized("上传失败", "Upload failed")
+                    mutableState.update { current ->
+                        current.copy(
+                            webDavStatus = WebDavSyncStatus.Error(detail),
+                            message = if (silent) current.message else localized("上传失败：$detail", "Upload failed: $detail"),
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    fun fetchWebDavBackup(config: WebDavConfig) {
+        if (mutableState.value.webDavStatus is WebDavSyncStatus.Busy) return
+        saveWebDavConfig(config)
+        mutableState.update {
+            it.copy(webDavStatus = WebDavSyncStatus.Busy(localized("正在拉取云端备份…", "Fetching cloud backup…")))
+        }
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) { WebDavSyncManager.fetchRemote(config) }
+            result.fold(
+                onSuccess = { preview ->
+                    mutableState.update {
+                        it.copy(
+                            pendingRemotePreview = preview,
+                            webDavStatus = WebDavSyncStatus.Idle,
+                        )
+                    }
+                },
+                onFailure = { error ->
+                    val detail = when (error) {
+                        is SyncCryptoException.MissingPassphrase ->
+                            localized("云端备份已加密，请先填写同步密钥", "Cloud backup is encrypted; enter sync passphrase first")
+                        is SyncCryptoException.WrongPassphrase ->
+                            localized("同步密钥错误或备份文件已损坏", "Wrong sync passphrase or corrupted backup")
+                        else -> error.message ?: localized("拉取失败", "Fetch failed")
+                    }
+                    mutableState.update {
+                        it.copy(
+                            webDavStatus = WebDavSyncStatus.Error(detail),
+                            message = localized("恢复失败：$detail", "Restore failed: $detail"),
+                        )
+                    }
+                },
+            )
+        }
+    }
+
+    fun applyRemoteBackup(mode: RestoreMode) {
+        val preview = mutableState.value.pendingRemotePreview ?: return
+        val local = buildLocalSnapshot(mutableState.value)
+        val target = when (mode) {
+            RestoreMode.MERGE -> SyncSnapshotCodec.merge(local, preview.snapshot)
+            RestoreMode.OVERWRITE -> preview.snapshot
+        }
+        suppressAutoUpload = true
+        try {
+            repository.replaceAll(target.history, target.routes, target.appRules)
+            target.settings?.let(::persistSyncedSettings)
+            val now = System.currentTimeMillis()
+            val summary = localized(
+                if (mode == RestoreMode.MERGE) {
+                    "已合并恢复 ${target.history.size} 点 / ${target.routes.size} 路线 / ${target.appRules.size} 规则"
+                } else {
+                    "已覆盖恢复 ${target.history.size} 点 / ${target.routes.size} 路线 / ${target.appRules.size} 规则"
+                },
+                if (mode == RestoreMode.MERGE) {
+                    "Merged ${target.history.size} pts / ${target.routes.size} routes / ${target.appRules.size} rules"
+                } else {
+                    "Restored ${target.history.size} pts / ${target.routes.size} routes / ${target.appRules.size} rules"
+                },
+            )
+            webDavStore.updateLastSync(now, summary)
+            mutableState.update { current ->
+                val s = target.settings
+                current.copy(
+                    history = repository.history(),
+                    savedRoutes = repository.routes(),
+                    appRules = repository.appRules(),
+                    speed = s?.speed ?: current.speed,
+                    altitude = s?.altitude ?: current.altitude,
+                    accuracy = s?.accuracy ?: current.accuracy,
+                    naturalVariationEnabled = s?.naturalVariationEnabled ?: current.naturalVariationEnabled,
+                    jitter = s?.jitter ?: current.jitter,
+                    rewriteNetworkSources = s?.rewriteNetworkSources ?: current.rewriteNetworkSources,
+                    blockWifiSignals = s?.blockWifiSignals ?: current.blockWifiSignals,
+                    blockCellSignals = s?.blockCellSignals ?: current.blockCellSignals,
+                    forgeGnssStatus = s?.forgeGnssStatus ?: current.forgeGnssStatus,
+                    satelliteCount = s?.satelliteCount ?: current.satelliteCount,
+                    synthesizeSteps = s?.synthesizeSteps ?: current.synthesizeSteps,
+                    cadenceStepsPerMinute = s?.cadenceStepsPerMinute ?: current.cadenceStepsPerMinute,
+                    routeUpdateIntervalMillis = s?.routeUpdateIntervalMillis ?: current.routeUpdateIntervalMillis,
+                    routeBehavior = s?.routeBehavior ?: current.routeBehavior,
+                    coordOffsetMode = s?.coordOffsetMode ?: current.coordOffsetMode,
+                    overlayStartCollapsed = s?.overlayStartCollapsed ?: current.overlayStartCollapsed,
+                    loggingEnabled = s?.loggingEnabled ?: current.loggingEnabled,
+                    monetEnabled = s?.monetEnabled ?: current.monetEnabled,
+                    themeMode = s?.themeMode ?: current.themeMode,
+                    mapStyle = s?.mapStyle ?: current.mapStyle,
+                    language = s?.language ?: current.language,
+                    pendingRemotePreview = null,
+                    webDavConfig = current.webDavConfig.copy(lastSyncAt = now, lastSyncSummary = summary),
+                    webDavStatus = WebDavSyncStatus.Success(summary),
+                    security = current.security.copy(dataEncryptedOnDisk = repository.isDataEncryptedOnDisk()),
+                    message = summary,
+                )
+            }
+            syncAppRulesIfRoot()
+        } finally {
+            suppressAutoUpload = false
+        }
+    }
+
+    fun dismissRemotePreview() = mutableState.update { it.copy(pendingRemotePreview = null) }
+
+    private fun scheduleAutoUpload() {
+        if (suppressAutoUpload) return
+        val config = mutableState.value.webDavConfig
+        if (!config.autoUpload || !config.isConfigured) return
+        autoUploadJob?.cancel()
+        autoUploadJob = viewModelScope.launch {
+            delay(5_000L)
+            val latest = mutableState.value.webDavConfig
+            if (latest.autoUpload && latest.isConfigured && mutableState.value.webDavStatus !is WebDavSyncStatus.Busy) {
+                performUpload(latest, silent = true)
+            }
+        }
+    }
+
+    private fun buildLocalSnapshot(state: AtlasUiState): SyncSnapshot = SyncSnapshot(
+        schemaVersion = SyncSnapshot.SCHEMA_VERSION,
+        appVersion = BuildConfig.VERSION_NAME,
+        exportedAt = System.currentTimeMillis(),
+        deviceName = "${Build.MANUFACTURER} ${Build.MODEL}".trim(),
+        history = repository.history(),
+        routes = repository.routes(),
+        appRules = repository.appRules(),
+        settings = SyncedSettings(
+            speed = state.speed,
+            altitude = state.altitude,
+            accuracy = state.accuracy,
+            naturalVariationEnabled = state.naturalVariationEnabled,
+            jitter = state.jitter,
+            rewriteNetworkSources = state.rewriteNetworkSources,
+            blockWifiSignals = state.blockWifiSignals,
+            blockCellSignals = state.blockCellSignals,
+            forgeGnssStatus = state.forgeGnssStatus,
+            satelliteCount = state.satelliteCount,
+            synthesizeSteps = state.synthesizeSteps,
+            cadenceStepsPerMinute = state.cadenceStepsPerMinute,
+            routeUpdateIntervalMillis = state.routeUpdateIntervalMillis,
+            routeBehavior = state.routeBehavior,
+            coordOffsetMode = state.coordOffsetMode,
+            overlayStartCollapsed = state.overlayStartCollapsed,
+            loggingEnabled = state.loggingEnabled,
+            monetEnabled = state.monetEnabled,
+            themeMode = state.themeMode,
+            mapStyle = state.mapStyle,
+            language = state.language,
+        ),
+    )
+
+    private fun persistSyncedSettings(s: SyncedSettings) {
+        preferences.edit()
+            .putFloat("speed", s.speed.toFloat())
+            .putFloat("altitude", s.altitude.toFloat())
+            .putFloat("accuracy", s.accuracy)
+            .putBoolean("natural_variation", s.naturalVariationEnabled)
+            .putFloat("jitter", s.jitter)
+            .putBoolean("rewrite_network", s.rewriteNetworkSources)
+            .putBoolean("block_wifi", s.blockWifiSignals)
+            .putBoolean("block_cell", s.blockCellSignals)
+            .putBoolean("forge_gnss", s.forgeGnssStatus)
+            .putInt("satellites", s.satelliteCount)
+            .putBoolean("synthesize_steps", s.synthesizeSteps)
+            .putFloat("cadence", s.cadenceStepsPerMinute)
+            .putInt("route_update_interval", s.routeUpdateIntervalMillis)
+            .putString("route_behavior", s.routeBehavior.name)
+            .putString("coord_offset_mode", s.coordOffsetMode.name)
+            .putBoolean("overlay_start_collapsed", s.overlayStartCollapsed)
+            .putBoolean("logging", s.loggingEnabled)
+            .putBoolean("monet_enabled", s.monetEnabled)
+            .putString("theme_mode", s.themeMode.name)
+            .putString("map_style", s.mapStyle.name)
+            .putString("language", s.language.name)
+            .apply()
+    }
+
+    // ==================== LOCAL SECURITY & BIOMETRIC LOCK ====================
+
+    fun setLocalEncryptionEnabled(enabled: Boolean) {
+        securityPreferences.localEncryptionEnabled = enabled
+        mutableState.update { it.copy(security = it.security.copy(localEncryptionEnabled = enabled)) }
+        viewModelScope.launch {
+            val encrypted = withContext(Dispatchers.IO) {
+                repository.rewriteStorageEncryption(enabled)
+            }
+            mutableState.update {
+                it.copy(
+                    security = it.security.copy(dataEncryptedOnDisk = encrypted),
+                    message = if (enabled) {
+                        localized("已启用本机 AES-256 加密存储", "Local AES-256 encryption enabled")
+                    } else {
+                        localized("已切换为明文存储", "Switched to plaintext local storage")
+                    },
+                )
+            }
+        }
+    }
+
+    fun setBiometricLockEnabled(enabled: Boolean) {
+        securityPreferences.biometricLockEnabled = enabled
+        mutableState.update {
+            it.copy(
+                security = it.security.copy(
+                    biometricLockEnabled = enabled,
+                    isLocked = if (!enabled) false else it.security.isLocked,
+                ),
+                message = if (enabled) {
+                    localized("已启用生物识别应用锁", "Biometric app lock enabled")
+                } else {
+                    localized("已关闭生物识别应用锁", "Biometric app lock disabled")
+                },
+            )
+        }
+    }
+
+    fun setLockTimeoutSeconds(seconds: Int) {
+        securityPreferences.lockTimeoutSeconds = seconds
+        mutableState.update { it.copy(security = it.security.copy(lockTimeoutSeconds = seconds)) }
+    }
+
+    fun setBlockScreenshots(enabled: Boolean) {
+        securityPreferences.blockScreenshots = enabled
+        mutableState.update { it.copy(security = it.security.copy(blockScreenshots = enabled)) }
+    }
+
+    fun unlockApp() {
+        mutableState.update { it.copy(security = it.security.copy(isLocked = false)) }
+    }
+
+    fun checkAutoLockOnResume(lastBackgroundElapsedMs: Long) {
+        val current = mutableState.value.security
+        if (!current.biometricLockEnabled || !current.biometricAvailable || lastBackgroundElapsedMs <= 0L) return
+        val elapsedMs = SystemClock.elapsedRealtime() - lastBackgroundElapsedMs
+        if (elapsedMs >= current.lockTimeoutSeconds * 1_000L) {
+            mutableState.update { it.copy(security = it.security.copy(isLocked = true)) }
+        }
+    }
+
     private fun updateProfileSettings(transform: (AtlasUiState) -> AtlasUiState) {
         mutableState.update(transform)
         val current = mutableState.value
@@ -583,6 +979,7 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
         if (current.appRules.any { it.enabled }) {
             syncAppRulesIfRoot()
         }
+        scheduleAutoUpload()
     }
 
     private fun persistSimulationPreferences(state: AtlasUiState) {
@@ -741,6 +1138,7 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
     fun deleteRoute(route: SavedRoute) {
         repository.deleteRoute(route.id)
         mutableState.update { it.copy(savedRoutes = repository.routes()) }
+        scheduleAutoUpload()
     }
 
     fun renameRoute(route: SavedRoute, name: String) {
@@ -748,11 +1146,13 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
         if (normalized.isEmpty()) return
         repository.renameRoute(route.id, normalized)
         mutableState.update { it.copy(savedRoutes = repository.routes()) }
+        scheduleAutoUpload()
     }
 
     fun deleteHistory(point: MapPoint) {
         repository.deleteHistory(point)
         mutableState.update { it.copy(history = repository.history()) }
+        scheduleAutoUpload()
     }
 
     fun renameHistory(point: MapPoint, name: String) {
@@ -765,11 +1165,13 @@ class AtlasViewModel(application: Application) : AndroidViewModel(application) {
             ) it.selectedPoint.copy(name = normalized) else it.selectedPoint
             it.copy(history = repository.history(), selectedPoint = selected)
         }
+        scheduleAutoUpload()
     }
 
     fun clearHistory() {
         repository.clearHistory()
         mutableState.update { it.copy(history = emptyList()) }
+        scheduleAutoUpload()
     }
 
     fun stop() {

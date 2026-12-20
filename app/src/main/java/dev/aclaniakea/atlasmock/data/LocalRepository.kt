@@ -6,14 +6,17 @@ import dev.aclaniakea.atlasmock.model.AppMockRule
 import dev.aclaniakea.atlasmock.model.MapPoint
 import dev.aclaniakea.atlasmock.model.RouteBehavior
 import dev.aclaniakea.atlasmock.model.SavedRoute
+import dev.aclaniakea.atlasmock.security.LocalCryptoVault
+import dev.aclaniakea.atlasmock.security.SecurityPreferences
 import dev.aclaniakea.atlasmock.util.CoordinateOffsetMode
 import org.json.JSONArray
 import org.json.JSONObject
 
 class LocalRepository(context: Context) {
     private val preferences = context.getSharedPreferences("atlas_mock_data", Context.MODE_PRIVATE)
+    private val securityPreferences = SecurityPreferences(context)
 
-    fun history(): List<MapPoint> = decodePoints(preferences.getString(KEY_HISTORY, null)).take(30)
+    fun history(): List<MapPoint> = decodePoints(readString(KEY_HISTORY)).take(30)
 
     fun addHistory(point: MapPoint) {
         val updated = (listOf(point) + history())
@@ -35,7 +38,7 @@ class LocalRepository(context: Context) {
     fun clearHistory() = writeHistory(emptyList())
 
     fun routes(): List<SavedRoute> = runCatching {
-        val array = JSONArray(preferences.getString(KEY_ROUTES, "[]"))
+        val array = JSONArray(readString(KEY_ROUTES) ?: "[]")
         buildList {
             repeat(array.length()) { index ->
                 val item = array.getJSONObject(index)
@@ -50,23 +53,11 @@ class LocalRepository(context: Context) {
 
     fun saveRoute(route: SavedRoute) {
         val updated = (listOf(route) + routes()).distinctBy { it.id }.take(20)
-        val array = JSONArray()
-        updated.forEach { item ->
-            array.put(JSONObject()
-                .put("id", item.id)
-                .put("name", item.name)
-                .put("points", encodePoints(item.points)))
-        }
-        preferences.edit().putString(KEY_ROUTES, array.toString()).apply()
+        writeRoutes(updated)
     }
 
     fun deleteRoute(id: Long) {
-        val updated = routes().filterNot { it.id == id }
-        val array = JSONArray()
-        updated.forEach { item ->
-            array.put(JSONObject().put("id", item.id).put("name", item.name).put("points", encodePoints(item.points)))
-        }
-        preferences.edit().putString(KEY_ROUTES, array.toString()).apply()
+        writeRoutes(routes().filterNot { it.id == id })
     }
 
     fun renameRoute(id: Long, name: String) {
@@ -75,7 +66,7 @@ class LocalRepository(context: Context) {
     }
 
     fun appRules(): List<AppMockRule> = runCatching {
-        val array = JSONArray(preferences.getString(KEY_APP_RULES, "[]"))
+        val array = JSONArray(readString(KEY_APP_RULES) ?: "[]")
         buildList {
             repeat(array.length()) { index ->
                 decodeAppRule(array.getJSONObject(index))?.let(::add)
@@ -95,10 +86,65 @@ class LocalRepository(context: Context) {
         writeAppRules(appRules().filterNot { it.packageName == packageName })
     }
 
+    fun replaceAll(history: List<MapPoint>, routes: List<SavedRoute>, appRules: List<AppMockRule>) {
+        writeHistory(history.take(30))
+        writeRoutes(routes.take(20))
+        writeAppRules(appRules)
+    }
+
+    fun rewriteStorageEncryption(encrypt: Boolean): Boolean {
+        val editor = preferences.edit()
+        var anyEncrypted = false
+        var hadAnyValue = false
+        listOf(KEY_HISTORY, KEY_ROUTES, KEY_APP_RULES).forEach { key ->
+            val raw = preferences.getString(key, null) ?: return@forEach
+            val plain = LocalCryptoVault.decryptOrPlaintext(raw) ?: return@forEach
+            hadAnyValue = true
+            val encoded = if (encrypt) {
+                LocalCryptoVault.encrypt(plain).getOrDefault(plain)
+            } else {
+                plain
+            }
+            if (LocalCryptoVault.isEncrypted(encoded)) anyEncrypted = true
+            editor.putString(key, encoded)
+        }
+        editor.commit()
+        return if (hadAnyValue) anyEncrypted else encrypt && LocalCryptoVault.isKeystoreAvailable()
+    }
+
+    fun isDataEncryptedOnDisk(): Boolean {
+        val values = listOf(KEY_HISTORY, KEY_ROUTES, KEY_APP_RULES).mapNotNull { preferences.getString(it, null) }
+        if (values.isEmpty()) return securityPreferences.localEncryptionEnabled && LocalCryptoVault.isKeystoreAvailable()
+        return values.all(LocalCryptoVault::isEncrypted)
+    }
+
+    private fun readString(key: String): String? =
+        LocalCryptoVault.decryptOrPlaintext(preferences.getString(key, null))
+
+    private fun writeString(key: String, value: String) {
+        val stored = if (securityPreferences.localEncryptionEnabled) {
+            LocalCryptoVault.encrypt(value).getOrDefault(value)
+        } else {
+            value
+        }
+        preferences.edit().putString(key, stored).apply()
+    }
+
+    private fun writeRoutes(routes: List<SavedRoute>) {
+        val array = JSONArray()
+        routes.forEach { item ->
+            array.put(JSONObject()
+                .put("id", item.id)
+                .put("name", item.name)
+                .put("points", encodePoints(item.points)))
+        }
+        writeString(KEY_ROUTES, array.toString())
+    }
+
     private fun writeAppRules(rules: List<AppMockRule>) {
         val array = JSONArray()
         rules.forEach { array.put(encodeAppRule(it)) }
-        preferences.edit().putString(KEY_APP_RULES, array.toString()).apply()
+        writeString(KEY_APP_RULES, array.toString())
     }
 
     private fun encodeAppRule(rule: AppMockRule): JSONObject = JSONObject().apply {
@@ -190,7 +236,7 @@ class LocalRepository(context: Context) {
     }
 
     private fun writeHistory(points: List<MapPoint>) {
-        preferences.edit().putString(KEY_HISTORY, encodePoints(points).toString()).apply()
+        writeString(KEY_HISTORY, encodePoints(points).toString())
     }
 
     private fun decodePoints(raw: String?): List<MapPoint> = runCatching {

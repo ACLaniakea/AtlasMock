@@ -12,8 +12,8 @@ android {
         applicationId = "dev.aclaniakea.atlasmock"
         minSdk = 26
         targetSdk = 35
-        versionCode = 32
-        versionName = "1.8.1-beta.1"
+        versionCode = 33
+        versionName = "1.8.1-beta.2"
     }
 
     buildFeatures { compose = true; buildConfig = true }
@@ -37,7 +37,10 @@ dependencies {
     implementation("androidx.compose.material3:material3")
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.osmdroid:osmdroid-android:6.1.20")
+    implementation("com.squareup.okhttp3:okhttp:4.12.0")
+    implementation("androidx.biometric:biometric:1.1.0")
     compileOnly("de.robv.android.xposed:api:82")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303")
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

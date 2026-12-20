@@ -41,6 +41,10 @@ Licensed under [GPL-3.0-only](LICENSE).
 - Single-`setprop` compact `debug.atlasmock.pos` ticks, `/dev/null` child output redirection, and idle `su` shell cleanup.
 - Adaptive demand-driven schedulers (skipping `PASSIVE`, inactive, and screen-off stationary pushes), UID/state TTL caches, memoized map redraws, and skipping duplicate client hooks inside the shared `system` process.
 
+### Cloud Sync & Local Security
+- **WebDAV cloud sync with optional E2EE**: Syncs saved points, routes, per-app rules, and app/Hook/theme settings (excluding credentials) with Jianguoyun, Nextcloud, AList, or NAS servers. Supports automatic `MKCOL`, **Smart Merge / Overwrite** restore preview, optional 5s debounced auto-upload, HTTPS-by-default with LAN-only HTTP opt-in, and optional `PBKDF2WithHmacSHA256` + `AES-256-GCM` E2EE sync passphrase.
+- **Local Keystore encryption & biometric lock**: Encrypts local data and WebDAV credentials at rest via Android Keystore `AES-256-GCM` (auto-migrating legacy plaintext, `allowBackup="false"`), with optional `BiometricPrompt` app lock (configurable timeout) and `FLAG_SECURE` screenshot/recents protection.
+
 ### UI, Keep-Alive & Updates
 - Complete Material 3 light/dark/system color schemes with optional Monet dynamic colors and Chinese/English/system language selection.
 - Settings include a unified Root/LSPosed environment card (with scope shortcut), an OEM-tailored background keep-alive & lock-in-recents guide, an About card with open-source notices, one-tap diagnostics copy, and GitHub Releases update checking.
