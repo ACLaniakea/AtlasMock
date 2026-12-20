@@ -35,9 +35,6 @@ class ForegroundAppReceiver : BroadcastReceiver() {
                     }
                 }
             }
-            ForegroundAppHook.ACTION_BACKGROUND_APP -> {
-                LocationSimulationService.dispatchBackgroundIfRunning(pkg)
-            }
             ForegroundAppHook.ACTION_APP_DIED -> {
                 LocationSimulationService.dispatchAppDiedIfRunning(pkg)
             }

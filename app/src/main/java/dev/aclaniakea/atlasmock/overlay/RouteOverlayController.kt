@@ -19,6 +19,7 @@ import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import android.widget.HorizontalScrollView
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -35,6 +36,7 @@ class RouteOverlayController(
 ) {
     enum class State { READY, PREPARED, RUNNING, PAUSED, FINISHED }
     enum class OverlayMode { ROUTE, FIXED }
+    data class TargetItem(val key: String, val label: String, val running: Boolean)
 
     interface Callbacks {
         fun onPrepare()
@@ -47,6 +49,7 @@ class RouteOverlayController(
         fun onSpeedDelta(multiplier: Double) {}
         fun onSelectSavedLocation(index: Int) {}
         fun getSavedLocationNames(): List<String> = emptyList()
+        fun onSelectTarget(key: String) {}
     }
 
     private val windowManager = context.getSystemService(WindowManager::class.java)
@@ -59,10 +62,13 @@ class RouteOverlayController(
 
     private var capsuleDot: View? = null
     private var capsuleText: TextView? = null
+    private var capsuleCountBadge: TextView? = null
     private var capsuleActionButton: ImageButton? = null
 
     private var titleView: TextView? = null
     private var statusView: TextView? = null
+    private var targetTabsScrollView: HorizontalScrollView? = null
+    private var targetTabsContainer: LinearLayout? = null
     private var telemetryView: TextView? = null
     private var prepareButton: TextView? = null
     private var playPauseButton: TextView? = null
@@ -76,6 +82,10 @@ class RouteOverlayController(
     private var currentMode = OverlayMode.ROUTE
     private var currentTitle = ""
     private var currentTelemetry = ""
+    private var targetItems: List<TargetItem> = emptyList()
+    private var selectedTargetKey: String? = null
+    private var renderedTargets: List<TargetItem> = emptyList()
+    private var renderedSelectedKey: String? = null
     private var locked = preferences.getBoolean("locked", false)
     private var collapsed = appPreferences.getBoolean("overlay_start_collapsed", true)
     private var palette = OverlayPalette.resolve(context)
@@ -195,6 +205,36 @@ class RouteOverlayController(
         capsuleText = label
         row.addView(label, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = dp(6) })
 
+        val countBadge = TextView(context).apply {
+            textSize = 10f
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            minWidth = dp(20)
+            includeFontPadding = false
+            setPadding(dp(6), 0, dp(6), 0)
+            visibility = View.GONE
+            val badgeShape = GradientDrawable().apply {
+                cornerRadius = dp(10).toFloat()
+                setColor(palette.primaryContainer)
+            }
+            background = badgeShape
+            setTextColor(palette.onPrimaryContainer)
+            themeUpdates.add {
+                badgeShape.setColor(palette.primaryContainer)
+                setTextColor(palette.onPrimaryContainer)
+            }
+            setOnClickListener {
+                if (targetItems.size > 1) {
+                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    val currentIndex = targetItems.indexOfFirst { it.key == selectedTargetKey }.coerceAtLeast(0)
+                    val next = targetItems[(currentIndex + 1) % targetItems.size]
+                    callbacks.onSelectTarget(next.key)
+                }
+            }
+        }
+        capsuleCountBadge = countBadge
+        row.addView(countBadge, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(20)).apply { marginEnd = dp(4) })
+
         val quickBtn = iconButton(R.drawable.ic_overlay_play, t("快捷操作", "Quick action")) {
             performPrimaryAction()
         }.apply {
@@ -260,6 +300,20 @@ class RouteOverlayController(
         }
         installDragAndTapGesture(header) {}
         panel.addView(header, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+
+        val tabsContainer = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, dp(2))
+        }
+        targetTabsContainer = tabsContainer
+        val tabsScroll = HorizontalScrollView(context).apply {
+            isHorizontalScrollBarEnabled = false
+            visibility = View.GONE
+            addView(tabsContainer, android.widget.FrameLayout.LayoutParams(android.widget.FrameLayout.LayoutParams.WRAP_CONTENT, android.widget.FrameLayout.LayoutParams.WRAP_CONTENT))
+        }
+        targetTabsScrollView = tabsScroll
+        panel.addView(tabsScroll, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
 
         telemetryView = TextView(context).apply {
             textSize = 11f
@@ -411,36 +465,116 @@ class RouteOverlayController(
         root?.let(::applyContainerStyle)
     }
 
-    fun setState(state: State) {
+    fun updateTarget(
+        mode: OverlayMode,
+        title: String,
+        state: State,
+        telemetry: String,
+        targets: List<TargetItem>,
+        selectedKey: String?,
+    ) {
+        currentMode = mode
+        currentTitle = title
         currentState = state
+        currentTelemetry = telemetry
+        targetItems = targets
+        selectedTargetKey = selectedKey
         root?.post {
-            val isRunning = state == State.RUNNING || (currentMode == OverlayMode.FIXED && state != State.READY)
-            val stateText = if (currentMode == OverlayMode.FIXED) {
-                t("● 固定定位", "● Fixed")
-            } else {
-                when (state) {
-                    State.READY -> t("● 待预备", "● Ready")
-                    State.PREPARED -> t("● 已预备", "● Prepared")
-                    State.RUNNING -> t("● 运行中", "● Running")
-                    State.PAUSED -> t("● 已暂停", "● Paused")
-                    State.FINISHED -> t("● 已完成", "● Finished")
+            applyModeContent()
+            applyStateUi()
+            telemetryView?.text = currentTelemetry
+            telemetryView?.visibility = if (currentTelemetry.isBlank()) View.GONE else View.VISIBLE
+            rebuildTargetTabs()
+            updateCapsuleContent()
+            layoutParams?.let { params -> root?.let { view -> view.post { keepInsideScreen(view, params) } } }
+        }
+    }
+
+    private fun rebuildTargetTabs(force: Boolean = false) {
+        if (!force && renderedTargets == targetItems && renderedSelectedKey == selectedTargetKey) return
+        renderedTargets = targetItems
+        renderedSelectedKey = selectedTargetKey
+        val multi = targetItems.size > 1
+        targetTabsScrollView?.visibility = if (multi) View.VISIBLE else View.GONE
+        capsuleCountBadge?.visibility = if (multi) View.VISIBLE else View.GONE
+        capsuleCountBadge?.text = targetItems.size.toString()
+        val container = targetTabsContainer ?: return
+        container.removeAllViews()
+        if (!multi) return
+        targetItems.forEach { item ->
+            val selected = item.key == selectedTargetKey
+            val shortLabel = if (item.label.length > 6) item.label.take(5) + "…" else item.label
+            val chip = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(8), dp(4), dp(8), dp(4))
+                isClickable = true
+                isFocusable = true
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(12).toFloat()
+                    setColor(if (selected) palette.primaryContainer else palette.surfaceContainerHighest)
+                }
+                val dot = View(context).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(if (item.running) palette.primary else palette.paused)
+                    }
+                }
+                addView(dot, LinearLayout.LayoutParams(dp(6), dp(6)).apply { marginEnd = dp(5) })
+                val labelView = TextView(context).apply {
+                    text = shortLabel
+                    textSize = 10.5f
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    includeFontPadding = false
+                    setTextColor(if (selected) palette.onPrimaryContainer else palette.onSurface)
+                    if (selected) setTypeface(typeface, Typeface.BOLD)
+                }
+                addView(labelView)
+                setOnClickListener {
+                    performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY)
+                    callbacks.onSelectTarget(item.key)
                 }
             }
-            statusView?.text = stateText
-            statusView?.setTextColor(if (isRunning) palette.primary else palette.paused)
-            playPauseButton?.text = when (state) {
-                State.READY -> t("开始", "Start")
-                State.PREPARED -> t("开始", "Start")
-                State.RUNNING -> t("暂停", "Pause")
-                State.PAUSED -> t("继续", "Resume")
-                State.FINISHED -> t("重播", "Replay")
-            }
-            playPauseButton?.isEnabled = state != State.READY
-            playPauseButton?.alpha = if (state == State.READY) 0.45f else 1f
-            prepareButton?.isEnabled = state == State.READY || state == State.PREPARED || state == State.FINISHED
-            prepareButton?.alpha = if (prepareButton?.isEnabled == true) 1f else 0.45f
-            updateCapsuleContent()
+            container.addView(chip, LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(26)).apply {
+                marginEnd = dp(4)
+            })
         }
+    }
+
+    fun setState(state: State) {
+        currentState = state
+        root?.post { applyStateUi() }
+    }
+
+    private fun applyStateUi() {
+        val state = currentState
+        val isRunning = state == State.RUNNING || (currentMode == OverlayMode.FIXED && state != State.READY)
+        val stateText = if (currentMode == OverlayMode.FIXED) {
+            t("● 固定定位", "● Fixed")
+        } else {
+            when (state) {
+                State.READY -> t("● 待预备", "● Ready")
+                State.PREPARED -> t("● 已预备", "● Prepared")
+                State.RUNNING -> t("● 运行中", "● Running")
+                State.PAUSED -> t("● 已暂停", "● Paused")
+                State.FINISHED -> t("● 已完成", "● Finished")
+            }
+        }
+        statusView?.text = stateText
+        statusView?.setTextColor(if (isRunning) palette.primary else palette.paused)
+        playPauseButton?.text = when (state) {
+            State.READY -> t("开始", "Start")
+            State.PREPARED -> t("开始", "Start")
+            State.RUNNING -> t("暂停", "Pause")
+            State.PAUSED -> t("继续", "Resume")
+            State.FINISHED -> t("重播", "Replay")
+        }
+        playPauseButton?.isEnabled = state != State.READY
+        playPauseButton?.alpha = if (state == State.READY) 0.45f else 1f
+        prepareButton?.isEnabled = state == State.READY || state == State.PREPARED || state == State.FINISHED
+        prepareButton?.alpha = if (prepareButton?.isEnabled == true) 1f else 0.45f
+        updateCapsuleContent()
     }
 
     private fun updateCapsuleContent() {
@@ -470,6 +604,7 @@ class RouteOverlayController(
         palette = OverlayPalette.resolve(context)
         root?.let(::applyContainerStyle)
         themeUpdates.forEach { it() }
+        rebuildTargetTabs(force = true)
         setState(currentState)
     }
 
@@ -483,9 +618,12 @@ class RouteOverlayController(
         expandedView = null
         capsuleDot = null
         capsuleText = null
+        capsuleCountBadge = null
         capsuleActionButton = null
         titleView = null
         statusView = null
+        targetTabsScrollView = null
+        targetTabsContainer = null
         telemetryView = null
         prepareButton = null
         playPauseButton = null
@@ -493,6 +631,8 @@ class RouteOverlayController(
         routeControlsContainer = null
         speedRowContainer = null
         savedLocationsContainer = null
+        renderedTargets = emptyList()
+        renderedSelectedKey = null
         layoutParams = null
     }
 
@@ -695,6 +835,7 @@ private data class OverlayPalette(
     val primary: Int,
     val onPrimary: Int,
     val primaryContainer: Int,
+    val onPrimaryContainer: Int,
     val secondaryContainer: Int,
     val onSecondaryContainer: Int,
     val errorContainer: Int,
@@ -722,6 +863,7 @@ private data class OverlayPalette(
                 primary = colors.primary.toArgb(),
                 onPrimary = colors.onPrimary.toArgb(),
                 primaryContainer = colors.primaryContainer.toArgb(),
+                onPrimaryContainer = colors.onPrimaryContainer.toArgb(),
                 secondaryContainer = colors.secondaryContainer.toArgb(),
                 onSecondaryContainer = colors.onSecondaryContainer.toArgb(),
                 errorContainer = colors.errorContainer.toArgb(),

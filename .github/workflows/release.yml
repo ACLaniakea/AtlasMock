@@ -34,9 +34,20 @@ jobs:
       - name: Extract tag release notes
         run: git tag -l --format='%(contents)' "${GITHUB_REF_NAME}" > release_notes.md
 
+      - name: Detect prerelease tag
+        id: tag_meta
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           name: AtlasMock ${{ github.ref_name }}
           body_path: release_notes.md
+          prerelease: ${{ steps.tag_meta.outputs.prerelease == 'true' }}
           files: app/build/outputs/apk/debug/app-debug.apk

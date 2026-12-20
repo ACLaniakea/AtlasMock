@@ -94,11 +94,11 @@ class LocationSimulationService : Service() {
     private val appSessions = ConcurrentHashMap<String, AppSession>()
     private val slotSyncLock = Any()
 
-    // Shared overlay controller attached to either GLOBAL_TARGET ("") or a packageName
+    // Shared unified multi-target overlay controller (GLOBAL_TARGET = "" or packageName)
+    private val overlayLock = Any()
+    private val overlayTargets = LinkedHashSet<String>()
     private var overlay: RouteOverlayController? = null
     @Volatile private var overlayTargetKey: String? = null
-    @Volatile private var overlayAutoManaged = false
-    private var pendingAutoHideJob: Job? = null
 
     private val foregroundEventReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -106,7 +106,6 @@ class LocationSimulationService : Service() {
             if (pkg.isEmpty() || pkg == packageName) return
             when (intent?.action) {
                 ForegroundAppHook.ACTION_FOREGROUND_APP -> handleAppForeground(pkg)
-                ForegroundAppHook.ACTION_BACKGROUND_APP -> handleAppBackground(pkg)
                 ForegroundAppHook.ACTION_APP_DIED -> handleAppDied(pkg)
             }
         }
@@ -127,7 +126,6 @@ class LocationSimulationService : Service() {
         )
         val filter = IntentFilter().apply {
             addAction(ForegroundAppHook.ACTION_FOREGROUND_APP)
-            addAction(ForegroundAppHook.ACTION_BACKGROUND_APP)
             addAction(ForegroundAppHook.ACTION_APP_DIED)
         }
         ContextCompat.registerReceiver(this, foregroundEventReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
@@ -174,10 +172,6 @@ class LocationSimulationService : Service() {
             ACTION_APP_FOREGROUND -> {
                 val pkg = intent.getStringExtra(EXTRA_PACKAGE_NAME)?.trim().orEmpty()
                 if (pkg.isNotEmpty()) handleAppForeground(pkg, startId)
-            }
-            ACTION_APP_BACKGROUND -> {
-                val pkg = intent.getStringExtra(EXTRA_PACKAGE_NAME)?.trim().orEmpty()
-                if (pkg.isNotEmpty()) handleAppBackground(pkg, startId)
             }
             ACTION_APP_DIED -> {
                 val pkg = intent.getStringExtra(EXTRA_PACKAGE_NAME)?.trim().orEmpty()
@@ -272,7 +266,7 @@ class LocationSimulationService : Service() {
         globalCurrentPoint = profile.point
         globalProgress = 0f
         SimulationRuntime.routePaused.value = false
-        if (overlayTargetKey == GLOBAL_TARGET) dismissOverlay()
+        removeOverlayTarget(GLOBAL_TARGET)
         SimulationRuntime.mode.value = SimulationMode.FIXED
         updateNotification()
         refreshWakeLock()
@@ -310,10 +304,7 @@ class LocationSimulationService : Service() {
         SimulationRuntime.routePaused.value = true
         updateNotification()
         showOverlayForGlobal()
-        if (overlayTargetKey == GLOBAL_TARGET) {
-            overlay?.setState(RouteOverlayController.State.READY)
-            updateGlobalOverlayTelemetry()
-        }
+        refreshUnifiedOverlay()
     }
 
     private fun startGlobalRoute(
@@ -474,10 +465,7 @@ class LocationSimulationService : Service() {
                     globalRoutePaused = true
                     SimulationRuntime.routePaused.value = true
                     RootBridge.setPaused(true, baseProfile, globalCompletedSteps)
-                    if (overlayTargetKey == GLOBAL_TARGET) {
-                        overlay?.setState(RouteOverlayController.State.FINISHED)
-                        updateGlobalOverlayTelemetry()
-                    }
+                    refreshUnifiedOverlay()
                     updateNotification()
                     continue
                 }
@@ -504,10 +492,7 @@ class LocationSimulationService : Service() {
                 }
             }
         }
-        if (overlayTargetKey == GLOBAL_TARGET) {
-            overlay?.setState(RouteOverlayController.State.RUNNING)
-            updateGlobalOverlayTelemetry()
-        }
+        refreshUnifiedOverlay()
     }
 
     private fun updatePausedGlobalRouteProfile(profile: MockProfile) {
@@ -519,7 +504,7 @@ class LocationSimulationService : Service() {
     private fun stopGlobalSimulation() {
         globalJob?.cancel()
         globalJob = null
-        if (overlayTargetKey == GLOBAL_TARGET) dismissOverlay()
+        removeOverlayTarget(GLOBAL_TARGET)
         globalRouteProfile = null
         globalRuntimeProfile = null
         globalRoutePoints = emptyList()
@@ -576,7 +561,7 @@ class LocationSimulationService : Service() {
             appSessions.keys.filter { it !in enabledPkgs }.forEach { pkg ->
                 appSessions.remove(pkg)?.let { session ->
                     session.job?.cancel()
-                    if (overlayTargetKey == pkg) dismissOverlay()
+                    removeOverlayTarget(pkg)
                 }
             }
 
@@ -712,10 +697,8 @@ class LocationSimulationService : Service() {
     }
 
     private fun handleAppForeground(packageName: String, startId: Int? = null) {
-        pendingAutoHideJob?.cancel()
-        pendingAutoHideJob = null
         if (overlayTargetKey == packageName && overlay?.isShowing == true) {
-            overlayAutoManaged = true
+            refreshUnifiedOverlay()
             return
         }
         val rule = repository.appRule(packageName)
@@ -724,35 +707,16 @@ class LocationSimulationService : Service() {
             return
         }
         hydrateAppSessionsIfEmpty()
-        if (!showOverlayForApp(packageName, rule, autoManaged = true)) {
+        if (!showOverlayForApp(packageName, rule)) {
             stopSelfIfIdle(startId)
-        }
-    }
-
-    private fun handleAppBackground(packageName: String, startId: Int? = null) {
-        if (overlayTargetKey != packageName || !overlayAutoManaged) {
-            stopSelfIfIdle(startId)
-            return
-        }
-        pendingAutoHideJob?.cancel()
-        pendingAutoHideJob = scope.launch(Dispatchers.Main) {
-            delay(250L)
-            if (overlayTargetKey == packageName && overlayAutoManaged) {
-                dismissOverlay()
-                stopSelfIfIdle()
-            }
         }
     }
 
     private fun handleAppDied(packageName: String, startId: Int? = null) {
-        if (overlayTargetKey == packageName) {
-            pendingAutoHideJob?.cancel()
-            pendingAutoHideJob = null
-            dismissOverlay()
-        }
         if (appSessions.containsKey(packageName)) {
             stopAppSession(packageName)
         } else {
+            removeOverlayTarget(packageName)
             stopSelfIfIdle(startId)
         }
     }
@@ -760,12 +724,12 @@ class LocationSimulationService : Service() {
     private fun handleAppOverlayShow(packageName: String) {
         val rule = repository.appRule(packageName) ?: return
         hydrateAppSessionsIfEmpty()
-        showOverlayForApp(packageName, rule, autoManaged = false)
+        showOverlayForApp(packageName, rule)
     }
 
-    private fun showOverlayForApp(packageName: String, rule: AppMockRule, autoManaged: Boolean = false): Boolean {
+    private fun showOverlayForApp(packageName: String, rule: AppMockRule): Boolean {
         val createdFixed = !appSessions.containsKey(packageName) && rule.mode == AppMockMode.FIXED
-        val session = appSessions[packageName] ?: run {
+        appSessions[packageName] ?: run {
             val baseProfile = readBaseProfileFromPrefs()
             val resolved = rule.resolveProfile(baseProfile)
             AppSession(
@@ -782,113 +746,114 @@ class LocationSimulationService : Service() {
                 currentPoint = if (rule.mode == AppMockMode.ROUTE) rule.routePoints.firstOrNull() else rule.fixedPoint,
             ).also { appSessions[packageName] = it }
         }
-        val mode = if (rule.mode == AppMockMode.ROUTE) {
-            RouteOverlayController.OverlayMode.ROUTE
-        } else {
-            RouteOverlayController.OverlayMode.FIXED
-        }
-        val overlayState = session.state.toOverlayState()
-        dismissOverlay()
-        val controller = RouteOverlayController(this, appOverlayCallbacks(packageName))
-        val shown = controller.show(
-            mode = mode,
-            title = rule.appLabel,
-            startCollapsed = preferences.getBoolean("overlay_start_collapsed", true),
-        )
-        if (!shown) {
-            publishAppStates()
-            return false
-        }
-        overlayTargetKey = packageName
-        overlayAutoManaged = autoManaged
-        SimulationRuntime.overlayTargetKey.value = packageName
-        overlay = controller
-        controller.setState(overlayState)
-        updateAppOverlayTelemetry(session)
+        val shown = ensureUnifiedOverlay(packageName)
         publishAppStates()
         if (createdFixed) {
             pushAllSlotsToRoot()
         }
-        return true
+        return shown
     }
 
-    private fun appOverlayCallbacks(packageName: String) = object : RouteOverlayController.Callbacks {
+    private fun prepareAppRoute(packageName: String) {
+        val session = appSessions[packageName] ?: return
+        if (session.rule.mode != AppMockMode.ROUTE || session.routePoints.size < 2) return
+        if (session.job?.isActive == true && session.state == AppSessionState.RUNNING) return
+        scope.launch {
+            val altitudes = TerrainElevation.elevations(session.routePoints).getOrNull()
+                ?.withFallback(session.profile.altitudeMeters, session.routePoints.size)
+                ?: List(session.routePoints.size) { session.profile.altitudeMeters }
+            val startPoint = session.routePoints.first()
+            val startBearing = RouteInterpolator.bearingDegrees(session.routePoints[0], session.routePoints[1])
+            session.routeAltitudes = altitudes
+            session.currentPoint = startPoint
+            session.progress = 0f
+            session.routePrepared = true
+            session.routePaused = true
+            session.routeAtEnd = false
+            session.completedSteps = 0f
+            session.motionStartElapsedMs = SystemClock.elapsedRealtime()
+            session.profile = session.profile.copy(
+                point = startPoint,
+                altitudeMeters = altitudes.first(),
+                speedMetersPerSecond = 0.0,
+                bearingDegrees = startBearing,
+            )
+            session.state = AppSessionState.PREPARED
+            pushAllSlotsToRoot()
+            publishAppStates()
+            updateNotification()
+            refreshUnifiedOverlay()
+        }
+    }
+
+    private fun resumeAppRoute(packageName: String) {
+        val session = appSessions[packageName] ?: return
+        if (session.rule.mode != AppMockMode.ROUTE || session.routePoints.size < 2) return
+        if (session.job?.isActive != true) {
+            if (!session.routePrepared) return
+            startAppRouteLoop(session)
+            return
+        }
+        if (session.routeAtEnd) session.routeRestartRequested = true
+        session.routePaused = false
+        session.state = AppSessionState.RUNNING
+        session.motionStartElapsedMs = SystemClock.elapsedRealtime()
+        scope.launch {
+            RootBridge.setAppPaused(packageName, false, session.profile, session.completedSteps)
+        }
+        publishAppStates()
+        updateNotification()
+        refreshUnifiedOverlay()
+    }
+
+    private fun pauseAppRoute(packageName: String) {
+        val session = appSessions[packageName] ?: return
+        session.routePaused = true
+        session.joystickX = 0f
+        session.joystickY = 0f
+        session.state = AppSessionState.PAUSED
+        scope.launch {
+            RootBridge.setAppPaused(packageName, true, session.profile, session.completedSteps)
+        }
+        publishAppStates()
+        updateNotification()
+        refreshUnifiedOverlay()
+    }
+
+    private fun selectSavedLocationForApp(packageName: String, index: Int) {
+        val session = appSessions[packageName] ?: return
+        val point = repository.history().getOrNull(index) ?: return
+        session.currentPoint = point
+        session.profile = session.profile.copy(point = point)
+        session.rule = session.rule.copy(fixedPoint = point)
+        repository.saveAppRule(session.rule)
+        scope.launch {
+            RootBridge.updateAppPosition(packageName, session.profile)
+        }
+        publishAppStates()
+        updateAppOverlayTelemetry(session)
+    }
+
+    private val unifiedOverlayCallbacks = object : RouteOverlayController.Callbacks {
         override fun onPrepare() {
-            val session = appSessions[packageName] ?: return
-            if (session.rule.mode != AppMockMode.ROUTE || session.routePoints.size < 2) return
-            if (session.job?.isActive == true && session.state == AppSessionState.RUNNING) return
-            scope.launch {
-                val altitudes = TerrainElevation.elevations(session.routePoints).getOrNull()
-                    ?.withFallback(session.profile.altitudeMeters, session.routePoints.size)
-                    ?: List(session.routePoints.size) { session.profile.altitudeMeters }
-                val startPoint = session.routePoints.first()
-                val startBearing = RouteInterpolator.bearingDegrees(session.routePoints[0], session.routePoints[1])
-                session.routeAltitudes = altitudes
-                session.currentPoint = startPoint
-                session.progress = 0f
-                session.routePrepared = true
-                session.routePaused = true
-                session.routeAtEnd = false
-                session.completedSteps = 0f
-                session.motionStartElapsedMs = SystemClock.elapsedRealtime()
-                session.profile = session.profile.copy(
-                    point = startPoint,
-                    altitudeMeters = altitudes.first(),
-                    speedMetersPerSecond = 0.0,
-                    bearingDegrees = startBearing,
-                )
-                session.state = AppSessionState.PREPARED
-                pushAllSlotsToRoot()
-                publishAppStates()
-                updateNotification()
-                if (overlayTargetKey == packageName) {
-                    overlay?.setState(RouteOverlayController.State.PREPARED)
-                    updateAppOverlayTelemetry(session)
-                }
-            }
+            val key = overlayTargetKey ?: return
+            if (key == GLOBAL_TARGET) prepareGlobalRouteFromOverlay() else prepareAppRoute(key)
         }
 
         override fun onResume() {
-            val session = appSessions[packageName] ?: return
-            if (session.rule.mode != AppMockMode.ROUTE || session.routePoints.size < 2) return
-            if (session.job?.isActive != true) {
-                if (!session.routePrepared) return
-                startAppRouteLoop(session)
-                return
-            }
-            if (session.routeAtEnd) session.routeRestartRequested = true
-            session.routePaused = false
-            session.state = AppSessionState.RUNNING
-            session.motionStartElapsedMs = SystemClock.elapsedRealtime()
-            scope.launch {
-                RootBridge.setAppPaused(packageName, false, session.profile, session.completedSteps)
-            }
-            publishAppStates()
-            updateNotification()
-            if (overlayTargetKey == packageName) {
-                overlay?.setState(RouteOverlayController.State.RUNNING)
-                updateAppOverlayTelemetry(session)
-            }
+            val key = overlayTargetKey ?: return
+            if (key == GLOBAL_TARGET) resumeGlobalRouteFromOverlay() else resumeAppRoute(key)
         }
 
         override fun onPause() {
-            val session = appSessions[packageName] ?: return
-            session.routePaused = true
-            session.joystickX = 0f
-            session.joystickY = 0f
-            session.state = AppSessionState.PAUSED
-            scope.launch {
-                RootBridge.setAppPaused(packageName, true, session.profile, session.completedSteps)
-            }
-            publishAppStates()
-            updateNotification()
-            if (overlayTargetKey == packageName) {
-                overlay?.setState(RouteOverlayController.State.PAUSED)
-                updateAppOverlayTelemetry(session)
-            }
+            val key = overlayTargetKey ?: return
+            if (key == GLOBAL_TARGET) pauseGlobalRouteFromOverlay() else pauseAppRoute(key)
         }
 
-        override fun onStop() = stopAppSession(packageName)
+        override fun onStop() {
+            val key = overlayTargetKey ?: return
+            if (key == GLOBAL_TARGET) stopGlobalSimulation() else stopAppSession(key)
+        }
 
         override fun onClose() {
             dismissOverlay()
@@ -896,42 +861,66 @@ class LocationSimulationService : Service() {
         }
 
         override fun onOpenApp() {
-            startActivity(
-                Intent(this@LocationSimulationService, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
-                    .putExtra(MainActivity.EXTRA_PICK_FOR_PACKAGE, packageName),
-            )
+            val key = overlayTargetKey
+            val intent = Intent(this@LocationSimulationService, MainActivity::class.java)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+            if (!key.isNullOrEmpty()) {
+                intent.putExtra(MainActivity.EXTRA_PICK_FOR_PACKAGE, key)
+            }
+            startActivity(intent)
         }
 
         override fun onJoystick(x: Float, y: Float) {
-            val session = appSessions[packageName] ?: return
-            session.joystickX = x
-            session.joystickY = y
-            if (session.rule.mode == AppMockMode.FIXED && hypot(x, y) >= 0.12f) {
-                ensureFixedJoystickLoop(session)
+            val key = overlayTargetKey ?: return
+            if (key == GLOBAL_TARGET) {
+                globalJoystickX = x
+                globalJoystickY = y
+            } else {
+                val session = appSessions[key] ?: return
+                session.joystickX = x
+                session.joystickY = y
+                if (session.rule.mode == AppMockMode.FIXED && hypot(x, y) >= 0.12f) {
+                    ensureFixedJoystickLoop(session)
+                }
             }
         }
 
         override fun onSpeedDelta(multiplier: Double) {
-            val session = appSessions[packageName] ?: return
-            session.speedMultiplier = (session.speedMultiplier * multiplier).coerceIn(0.2, 8.0)
-            updateAppOverlayTelemetry(session)
+            val key = overlayTargetKey ?: return
+            if (key == GLOBAL_TARGET) {
+                globalRouteSpeedMultiplier = (globalRouteSpeedMultiplier * multiplier).coerceIn(0.2, 8.0)
+                updateGlobalOverlayTelemetry()
+            } else {
+                val session = appSessions[key] ?: return
+                session.speedMultiplier = (session.speedMultiplier * multiplier).coerceIn(0.2, 8.0)
+                updateAppOverlayTelemetry(session)
+            }
         }
 
         override fun getSavedLocationNames(): List<String> = repository.history().take(3).map { it.name }
 
         override fun onSelectSavedLocation(index: Int) {
-            val session = appSessions[packageName] ?: return
-            val point = repository.history().getOrNull(index) ?: return
-            session.currentPoint = point
-            session.profile = session.profile.copy(point = point)
-            session.rule = session.rule.copy(fixedPoint = point)
-            repository.saveAppRule(session.rule)
-            scope.launch {
-                RootBridge.updateAppPosition(packageName, session.profile)
+            val key = overlayTargetKey ?: return
+            if (key != GLOBAL_TARGET) selectSavedLocationForApp(key, index)
+        }
+
+        override fun onSelectTarget(key: String) {
+            val valid = synchronized(overlayLock) { key in overlayTargets }
+            if (!valid || key == overlayTargetKey) return
+            // Clear joystick on the previous target before switching.
+            val prev = overlayTargetKey
+            if (prev == GLOBAL_TARGET) {
+                globalJoystickX = 0f
+                globalJoystickY = 0f
+            } else if (prev != null) {
+                appSessions[prev]?.let {
+                    it.joystickX = 0f
+                    it.joystickY = 0f
+                }
             }
-            publishAppStates()
-            updateAppOverlayTelemetry(session)
+            overlayTargetKey = key
+            SimulationRuntime.overlayTargetKey.value = key
+            refreshUnifiedOverlay()
         }
     }
 
@@ -988,10 +977,7 @@ class LocationSimulationService : Service() {
         refreshWakeLock()
         publishAppStates()
         updateNotification()
-        if (overlayTargetKey == pkg) {
-            overlay?.setState(RouteOverlayController.State.RUNNING)
-            updateAppOverlayTelemetry(session)
-        }
+        refreshUnifiedOverlay()
 
         session.job = scope.launch {
             var segmentIndex = 0
@@ -1118,10 +1104,7 @@ class LocationSimulationService : Service() {
                     session.state = AppSessionState.FINISHED
                     RootBridge.setAppPaused(pkg, true, session.profile, session.completedSteps)
                     publishAppStates()
-                    if (overlayTargetKey == pkg) {
-                        overlay?.setState(RouteOverlayController.State.FINISHED)
-                        updateAppOverlayTelemetry(session)
-                    }
+                    refreshUnifiedOverlay()
                     updateNotification()
                     continue
                 }
@@ -1165,7 +1148,7 @@ class LocationSimulationService : Service() {
         } else {
             appSessions.remove(packageName)
         }
-        if (overlayTargetKey == packageName) dismissOverlay()
+        removeOverlayTarget(packageName)
         publishAppStates()
         refreshWakeLock()
         updateNotification()
@@ -1178,7 +1161,17 @@ class LocationSimulationService : Service() {
     private fun stopAllAppSessions() {
         appSessions.values.forEach { it.job?.cancel() }
         appSessions.clear()
-        if (overlayTargetKey != null && overlayTargetKey != GLOBAL_TARGET) dismissOverlay()
+        val hasGlobal = synchronized(overlayLock) {
+            overlayTargets.retainAll(setOf(GLOBAL_TARGET))
+            GLOBAL_TARGET in overlayTargets
+        }
+        if (hasGlobal) {
+            overlayTargetKey = GLOBAL_TARGET
+            SimulationRuntime.overlayTargetKey.value = GLOBAL_TARGET
+            refreshUnifiedOverlay()
+        } else {
+            dismissOverlay()
+        }
         publishAppStates()
         refreshWakeLock()
         updateNotification()
@@ -1260,117 +1253,224 @@ class LocationSimulationService : Service() {
         SimulationRuntime.activeAppStates.value = snapshot
     }
 
-    // ==================== GLOBAL OVERLAY ====================
+    // ==================== UNIFIED OVERLAY ====================
+
+    private fun prepareGlobalRouteFromOverlay() {
+        if (globalJob?.isActive == true) return
+        val profile = globalRouteProfile ?: return
+        val points = globalRoutePoints
+        if (points.size < 2) return
+        scope.launch {
+            val startProfile = profile.copy(
+                point = points.first(),
+                speedMetersPerSecond = 0.0,
+                bearingDegrees = RouteInterpolator.bearingDegrees(points[0], points[1]),
+            )
+            RootBridge.enable(startProfile).onSuccess {
+                RootBridge.setPaused(true, profile, 0f)
+                globalRoutePrepared = true
+                globalCurrentPoint = points.first()
+                SimulationRuntime.mode.value = SimulationMode.ROUTE
+                SimulationRuntime.routePaused.value = true
+                updateNotification()
+                refreshUnifiedOverlay()
+            }.onFailure {
+                refreshUnifiedOverlay()
+            }
+        }
+    }
+
+    private fun resumeGlobalRouteFromOverlay() {
+        if (globalJob?.isActive != true) {
+            if (!globalRoutePrepared) return
+            val profile = globalRouteProfile ?: return
+            val points = globalRoutePoints
+            if (points.size >= 2) {
+                startGlobalRoute(profile, points, globalRouteAltitudes, globalRouteLoop, true)
+            }
+            return
+        }
+        if (globalRouteAtEnd) globalRouteRestartRequested = true
+        globalRoutePaused = false
+        SimulationRuntime.routePaused.value = false
+        updateNotification()
+        refreshUnifiedOverlay()
+        globalRouteProfile?.let { profile ->
+            scope.launch { RootBridge.setPaused(false, profile, globalCompletedSteps) }
+        }
+    }
+
+    private fun pauseGlobalRouteFromOverlay() {
+        globalRoutePaused = true
+        SimulationRuntime.routePaused.value = true
+        globalJoystickX = 0f
+        globalJoystickY = 0f
+        updateNotification()
+        refreshUnifiedOverlay()
+        globalRouteProfile?.let { profile ->
+            scope.launch { RootBridge.setPaused(true, profile, globalCompletedSteps) }
+        }
+    }
 
     private fun showOverlayForGlobal() {
-        dismissOverlay()
-        val controller = RouteOverlayController(this, object : RouteOverlayController.Callbacks {
-            override fun onPrepare() {
-                if (globalJob?.isActive == true) return
-                val profile = globalRouteProfile ?: return
-                val points = globalRoutePoints
-                if (points.size < 2) return
-                scope.launch {
-                    val startProfile = profile.copy(
-                        point = points.first(),
-                        speedMetersPerSecond = 0.0,
-                        bearingDegrees = RouteInterpolator.bearingDegrees(points[0], points[1]),
-                    )
-                    RootBridge.enable(startProfile).onSuccess {
-                        RootBridge.setPaused(true, profile, 0f)
-                        globalRoutePrepared = true
-                        globalCurrentPoint = points.first()
-                        SimulationRuntime.mode.value = SimulationMode.ROUTE
-                        SimulationRuntime.routePaused.value = true
-                        updateNotification()
-                        if (overlayTargetKey == GLOBAL_TARGET) {
-                            overlay?.setState(RouteOverlayController.State.PREPARED)
-                            updateGlobalOverlayTelemetry()
-                        }
-                    }.onFailure {
-                        if (overlayTargetKey == GLOBAL_TARGET) overlay?.setState(RouteOverlayController.State.READY)
-                    }
-                }
+        ensureUnifiedOverlay(GLOBAL_TARGET)
+    }
+
+    private fun collectActiveRouteTargets(): List<String> = buildList {
+        if (globalJob?.isActive == true || globalRoutePrepared) {
+            add(GLOBAL_TARGET)
+        }
+        appSessions.values.forEach { session ->
+            if (session.rule.mode == AppMockMode.ROUTE &&
+                (session.state == AppSessionState.PREPARED ||
+                    session.state == AppSessionState.RUNNING ||
+                    session.state == AppSessionState.PAUSED ||
+                    session.state == AppSessionState.FINISHED)
+            ) {
+                add(session.rule.packageName)
             }
+        }
+    }
 
-            override fun onResume() {
-                if (globalJob?.isActive != true) {
-                    if (!globalRoutePrepared) return
-                    val profile = globalRouteProfile ?: return
-                    val points = globalRoutePoints
-                    if (points.size >= 2) {
-                        startGlobalRoute(profile, points, globalRouteAltitudes, globalRouteLoop, true)
-                    }
-                    return
-                }
-                if (globalRouteAtEnd) globalRouteRestartRequested = true
-                globalRoutePaused = false
-                SimulationRuntime.routePaused.value = false
-                updateNotification()
-                if (overlayTargetKey == GLOBAL_TARGET) {
-                    overlay?.setState(RouteOverlayController.State.RUNNING)
-                    updateGlobalOverlayTelemetry()
-                }
-                globalRouteProfile?.let { profile ->
-                    scope.launch { RootBridge.setPaused(false, profile, globalCompletedSteps) }
-                }
+    private fun isTargetValid(key: String): Boolean =
+        if (key == GLOBAL_TARGET) {
+            globalRouteProfile != null && globalRoutePoints.size >= 2
+        } else {
+            appSessions.containsKey(key)
+        }
+
+    private fun ensureUnifiedOverlay(selectKey: String): Boolean {
+        val (mode, title) = resolveOverlayPresentation(selectKey) ?: return false
+        synchronized(overlayLock) {
+            overlayTargets.retainAll { it == selectKey || isTargetValid(it) }
+            collectActiveRouteTargets().forEach { overlayTargets.add(it) }
+            overlayTargets.add(selectKey)
+        }
+        overlayTargetKey = selectKey
+        SimulationRuntime.overlayTargetKey.value = selectKey
+        val existing = overlay
+        if (existing?.isShowing == true) {
+            refreshUnifiedOverlay()
+            return true
+        }
+        val controller = RouteOverlayController(this, unifiedOverlayCallbacks)
+        val shown = controller.show(
+            mode = mode,
+            title = title,
+            startCollapsed = preferences.getBoolean("overlay_start_collapsed", true),
+        )
+        if (!shown) {
+            synchronized(overlayLock) { overlayTargets.remove(selectKey) }
+            overlayTargetKey = null
+            SimulationRuntime.overlayTargetKey.value = null
+            return false
+        }
+        overlay = controller
+        refreshUnifiedOverlay()
+        return true
+    }
+
+    private fun removeOverlayTarget(key: String) {
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { removeOverlayTarget(key) }
+            return
+        }
+        val nextKey = synchronized(overlayLock) {
+            overlayTargets.remove(key)
+            if (overlayTargets.isEmpty()) null
+            else if (overlayTargetKey == key) overlayTargets.first()
+            else overlayTargetKey
+        }
+        if (nextKey == null) {
+            dismissOverlay()
+        } else {
+            overlayTargetKey = nextKey
+            SimulationRuntime.overlayTargetKey.value = nextKey
+            refreshUnifiedOverlay()
+        }
+    }
+
+    private fun resolveOverlayPresentation(key: String): Pair<RouteOverlayController.OverlayMode, String>? =
+        if (key == GLOBAL_TARGET) {
+            RouteOverlayController.OverlayMode.ROUTE to localized("全局路线", "Global route")
+        } else {
+            val session = appSessions[key] ?: return null
+            val mode = if (session.rule.mode == AppMockMode.ROUTE) {
+                RouteOverlayController.OverlayMode.ROUTE
+            } else {
+                RouteOverlayController.OverlayMode.FIXED
             }
+            mode to session.rule.appLabel
+        }
 
-            override fun onPause() {
-                globalRoutePaused = true
-                SimulationRuntime.routePaused.value = true
-                globalJoystickX = 0f
-                globalJoystickY = 0f
-                updateNotification()
-                if (overlayTargetKey == GLOBAL_TARGET) {
-                    overlay?.setState(RouteOverlayController.State.PAUSED)
-                    updateGlobalOverlayTelemetry()
-                }
-                globalRouteProfile?.let { profile ->
-                    scope.launch { RootBridge.setPaused(true, profile, globalCompletedSteps) }
-                }
-            }
-
-            override fun onStop() = stopGlobalSimulation()
-
-            override fun onClose() {
-                dismissOverlay()
-                stopSelfIfIdle()
-            }
-
-            override fun onOpenApp() {
-                startActivity(
-                    Intent(this@LocationSimulationService, MainActivity::class.java)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
+    private fun refreshUnifiedOverlay() {
+        val controller = overlay ?: return
+        val selected = overlayTargetKey ?: return
+        val keysSnapshot = synchronized(overlayLock) {
+            overlayTargets.retainAll { isTargetValid(it) }
+            collectActiveRouteTargets().forEach { overlayTargets.add(it) }
+            overlayTargets.toList()
+        }
+        if (keysSnapshot.isEmpty()) {
+            dismissOverlay()
+            return
+        }
+        val activeSelected = if (selected in keysSnapshot) selected else keysSnapshot.first().also {
+            overlayTargetKey = it
+            SimulationRuntime.overlayTargetKey.value = it
+        }
+        val items = keysSnapshot.mapNotNull { key ->
+            if (key == GLOBAL_TARGET) {
+                RouteOverlayController.TargetItem(
+                    key = GLOBAL_TARGET,
+                    label = localized("全局路线", "Global"),
+                    running = globalJob?.isActive == true && !globalRoutePaused && !globalRouteAtEnd,
+                )
+            } else {
+                val session = appSessions[key] ?: return@mapNotNull null
+                RouteOverlayController.TargetItem(
+                    key = key,
+                    label = session.rule.appLabel,
+                    running = session.state == AppSessionState.RUNNING || session.state == AppSessionState.FIXED,
                 )
             }
-
-            override fun onJoystick(x: Float, y: Float) {
-                globalJoystickX = x
-                globalJoystickY = y
-            }
-
-            override fun onSpeedDelta(multiplier: Double) {
-                globalRouteSpeedMultiplier = (globalRouteSpeedMultiplier * multiplier).coerceIn(0.2, 8.0)
-                updateGlobalOverlayTelemetry()
-            }
-        })
-        val title = localized("全局路线", "Global route")
-        if (controller.show(RouteOverlayController.OverlayMode.ROUTE, title, preferences.getBoolean("overlay_start_collapsed", true))) {
-            overlayTargetKey = GLOBAL_TARGET
-            SimulationRuntime.overlayTargetKey.value = GLOBAL_TARGET
-            overlay = controller
-            controller.setState(
-                when {
-                    globalRouteAtEnd -> RouteOverlayController.State.FINISHED
-                    globalJob?.isActive != true && globalRoutePrepared -> RouteOverlayController.State.PREPARED
-                    globalJob?.isActive != true -> RouteOverlayController.State.READY
-                    globalRoutePaused -> RouteOverlayController.State.PAUSED
-                    else -> RouteOverlayController.State.RUNNING
-                },
-            )
-            updateGlobalOverlayTelemetry()
         }
+        val mode: RouteOverlayController.OverlayMode
+        val title: String
+        val state: RouteOverlayController.State
+        val telemetry: String
+        if (activeSelected == GLOBAL_TARGET) {
+            mode = RouteOverlayController.OverlayMode.ROUTE
+            title = localized("全局路线", "Global route")
+            state = when {
+                globalRouteAtEnd -> RouteOverlayController.State.FINISHED
+                globalJob?.isActive != true && globalRoutePrepared -> RouteOverlayController.State.PREPARED
+                globalJob?.isActive != true -> RouteOverlayController.State.READY
+                globalRoutePaused -> RouteOverlayController.State.PAUSED
+                else -> RouteOverlayController.State.RUNNING
+            }
+            val speedKmh = ((globalRuntimeProfile?.speedMetersPerSecond ?: 0.0) * globalRouteSpeedMultiplier * 3.6)
+            val percent = (globalProgress * 100f).toInt().coerceIn(0, 100)
+            telemetry = "%.1f km/h · %d%%".format(speedKmh, percent)
+        } else {
+            val session = appSessions[activeSelected] ?: return
+            mode = if (session.rule.mode == AppMockMode.ROUTE) {
+                RouteOverlayController.OverlayMode.ROUTE
+            } else {
+                RouteOverlayController.OverlayMode.FIXED
+            }
+            title = session.rule.appLabel
+            state = session.state.toOverlayState()
+            telemetry = if (session.rule.mode == AppMockMode.ROUTE) {
+                val speedKmh = session.rule.speedMetersPerSecond * session.speedMultiplier * 3.6
+                val percent = (session.progress * 100f).toInt().coerceIn(0, 100)
+                "%.1f km/h · %d%%".format(speedKmh, percent)
+            } else {
+                val p = session.currentPoint ?: session.rule.fixedPoint
+                if (p != null) "%.4f, %.4f".format(p.latitude, p.longitude) else localized("真实位置", "Real location")
+            }
+        }
+        controller.updateTarget(mode, title, state, telemetry, items, activeSelected)
     }
 
     private fun updateGlobalOverlayTelemetry() {
@@ -1397,9 +1497,11 @@ class LocationSimulationService : Service() {
     }
 
     private fun dismissOverlay() {
-        pendingAutoHideJob?.cancel()
-        pendingAutoHideJob = null
-        overlayAutoManaged = false
+        if (Looper.myLooper() != Looper.getMainLooper()) {
+            mainHandler.post { dismissOverlay() }
+            return
+        }
+        synchronized(overlayLock) { overlayTargets.clear() }
         overlay?.dismiss()
         overlay = null
         overlayTargetKey = null
@@ -1484,7 +1586,6 @@ class LocationSimulationService : Service() {
         const val ACTION_OVERLAY_HIDE = "dev.aclaniakea.atlasmock.OVERLAY_HIDE"
         const val ACTION_SYNC_APP_RULES = "dev.aclaniakea.atlasmock.SYNC_APP_RULES"
         const val ACTION_APP_FOREGROUND = "dev.aclaniakea.atlasmock.APP_FOREGROUND"
-        const val ACTION_APP_BACKGROUND = "dev.aclaniakea.atlasmock.APP_BACKGROUND"
         const val ACTION_APP_DIED = "dev.aclaniakea.atlasmock.APP_DIED"
         const val ACTION_APP_OVERLAY_SHOW = "dev.aclaniakea.atlasmock.APP_OVERLAY_SHOW"
         const val ACTION_APP_STOP = "dev.aclaniakea.atlasmock.APP_STOP"
@@ -1526,14 +1627,6 @@ class LocationSimulationService : Service() {
             val instance = activeInstance ?: return false
             mainHandler.post {
                 if (activeInstance === instance) instance.handleAppForeground(packageName)
-            }
-            return true
-        }
-
-        fun dispatchBackgroundIfRunning(packageName: String): Boolean {
-            val instance = activeInstance ?: return false
-            mainHandler.post {
-                if (activeInstance === instance) instance.handleAppBackground(packageName)
             }
             return true
         }

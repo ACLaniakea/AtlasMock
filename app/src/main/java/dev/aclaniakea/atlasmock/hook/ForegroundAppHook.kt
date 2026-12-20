@@ -19,7 +19,6 @@ import java.util.concurrent.Executors
  */
 internal object ForegroundAppHook {
     const val ACTION_FOREGROUND_APP = "dev.aclaniakea.atlasmock.action.FOREGROUND_APP_CHANGED"
-    const val ACTION_BACKGROUND_APP = "dev.aclaniakea.atlasmock.action.FOREGROUND_APP_LEFT"
     const val ACTION_APP_DIED = "dev.aclaniakea.atlasmock.action.FOREGROUND_APP_DIED"
     const val ACTION_APP_FOREGROUND = "dev.aclaniakea.atlasmock.APP_FOREGROUND"
     const val EXTRA_PACKAGE_NAME = "package_name"
@@ -27,7 +26,6 @@ internal object ForegroundAppHook {
     private const val SERVICE_CLASS = "dev.aclaniakea.atlasmock.service.LocationSimulationService"
     private const val RECEIVER_CLASS = "dev.aclaniakea.atlasmock.service.ForegroundAppReceiver"
     private const val METHOD_APP_FOREGROUND = "app_foreground"
-    private const val METHOD_APP_BACKGROUND = "app_background"
     private const val METHOD_APP_DIED = "app_died"
     private const val KEY_NEED_SERVICE = "need_service"
     private val CONTROL_URI: Uri = Uri.parse("content://dev.aclaniakea.atlasmock.control")
@@ -47,7 +45,6 @@ internal object ForegroundAppHook {
     }
 
     @Volatile private var lastObservedPackage: String? = null
-    @Volatile private var activePopupPackage: String? = null
     @Volatile private var cachedSystemContext: Context? = null
 
     fun install(classLoader: ClassLoader) {
@@ -105,7 +102,6 @@ internal object ForegroundAppHook {
     private fun onMainProcessDied(pkg: String, service: Any?) {
         if (pkg == ATLAS_PACKAGE || !MockStateReader.shouldPopupOnOpen(pkg)) return
         if (lastObservedPackage == pkg) lastObservedPackage = null
-        if (activePopupPackage == pkg) activePopupPackage = null
         val context = obtainSystemContext(service, null) ?: return
         notifier.execute {
             val token = Binder.clearCallingIdentity()
@@ -139,45 +135,24 @@ internal object ForegroundAppHook {
         if (pkg in IGNORED_TRANSIENT_PACKAGES) return
         if (pkg == lastObservedPackage) return
         lastObservedPackage = pkg
+        if (pkg == ATLAS_PACKAGE || !MockStateReader.shouldPopupOnOpen(pkg)) return
 
-        if (pkg != ATLAS_PACKAGE && MockStateReader.shouldPopupOnOpen(pkg)) {
-            activePopupPackage = pkg
-            val context = obtainSystemContext(service, record) ?: return
-            notifier.execute {
-                val token = Binder.clearCallingIdentity()
-                try {
-                    val reply = callControlProvider(context, METHOD_APP_FOREGROUND, pkg)
-                    if (reply == null || reply.getBoolean(KEY_NEED_SERVICE, false)) {
-                        if (!startForegroundServiceFromSystem(context, pkg)) {
-                            sendBroadcastFallback(context, ACTION_FOREGROUND_APP, pkg)
-                        }
+        val context = obtainSystemContext(service, record) ?: return
+        notifier.execute {
+            val token = Binder.clearCallingIdentity()
+            try {
+                val reply = callControlProvider(context, METHOD_APP_FOREGROUND, pkg)
+                if (reply == null || reply.getBoolean(KEY_NEED_SERVICE, false)) {
+                    if (!startForegroundServiceFromSystem(context, pkg)) {
+                        sendBroadcastFallback(context, ACTION_FOREGROUND_APP, pkg)
                     }
-                } catch (error: Throwable) {
-                    if (MockStateReader.loggingEnabled()) {
-                        XposedBridge.log("AtlasMock: foreground notify failed: $error")
-                    }
-                } finally {
-                    Binder.restoreCallingIdentity(token)
                 }
-            }
-        } else {
-            val previous = activePopupPackage ?: return
-            activePopupPackage = null
-            val context = obtainSystemContext(service, record) ?: return
-            notifier.execute {
-                val token = Binder.clearCallingIdentity()
-                try {
-                    val reply = callControlProvider(context, METHOD_APP_BACKGROUND, previous)
-                    if (reply == null) {
-                        sendBroadcastFallback(context, ACTION_BACKGROUND_APP, previous)
-                    }
-                } catch (error: Throwable) {
-                    if (MockStateReader.loggingEnabled()) {
-                        XposedBridge.log("AtlasMock: background notify failed: $error")
-                    }
-                } finally {
-                    Binder.restoreCallingIdentity(token)
+            } catch (error: Throwable) {
+                if (MockStateReader.loggingEnabled()) {
+                    XposedBridge.log("AtlasMock: foreground notify failed: $error")
                 }
+            } finally {
+                Binder.restoreCallingIdentity(token)
             }
         }
     }

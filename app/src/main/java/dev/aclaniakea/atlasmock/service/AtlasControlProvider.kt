@@ -36,13 +36,6 @@ class AtlasControlProvider : ContentProvider() {
                     Bundle().apply { putBoolean(KEY_NEED_SERVICE, true) }
                 }
             }
-            METHOD_APP_BACKGROUND -> {
-                val pkg = arg?.trim().orEmpty()
-                if (pkg.isNotEmpty()) {
-                    LocationSimulationService.dispatchBackgroundIfRunning(pkg)
-                }
-                Bundle().apply { putBoolean(KEY_HANDLED, true) }
-            }
             METHOD_APP_DIED -> {
                 val pkg = arg?.trim().orEmpty()
                 if (pkg.isNotEmpty()) {
@@ -79,7 +72,6 @@ class AtlasControlProvider : ContentProvider() {
         const val AUTHORITY = "dev.aclaniakea.atlasmock.control"
         const val METHOD_PING = "ping"
         const val METHOD_APP_FOREGROUND = "app_foreground"
-        const val METHOD_APP_BACKGROUND = "app_background"
         const val METHOD_APP_DIED = "app_died"
         const val KEY_OK = "ok"
         const val KEY_HANDLED = "handled"
