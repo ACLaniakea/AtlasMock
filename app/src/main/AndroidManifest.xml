@@ -45,6 +45,10 @@
                 <action android:name="dev.aclaniakea.atlasmock.action.FOREGROUND_APP_CHANGED" />
             </intent-filter>
         </receiver>
+        <provider
+            android:name=".service.AtlasControlProvider"
+            android:authorities="dev.aclaniakea.atlasmock.control"
+            android:exported="false" />
 
         <meta-data android:name="xposedmodule" android:value="true" />
         <meta-data android:name="xposeddescription" android:value="Atlas Mock 系统级虚拟定位模块" />

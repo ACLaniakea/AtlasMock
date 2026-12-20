@@ -13,23 +13,33 @@ import dev.aclaniakea.atlasmock.hook.ForegroundAppHook
  */
 class ForegroundAppReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action != ForegroundAppHook.ACTION_FOREGROUND_APP) return
         val pkg = intent.getStringExtra(ForegroundAppHook.EXTRA_PACKAGE_NAME)?.trim().orEmpty()
         if (pkg.isEmpty() || pkg == context.packageName) return
-        val rule = LocalRepository(context).appRule(pkg) ?: return
-        if (!rule.enabled || !rule.popupOnOpen) return
+        when (intent.action) {
+            ForegroundAppHook.ACTION_FOREGROUND_APP -> {
+                val rule = LocalRepository(context).appRule(pkg) ?: return
+                if (!rule.enabled || !rule.popupOnOpen) return
+                if (LocationSimulationService.dispatchForegroundIfRunning(pkg)) return
 
-        val serviceIntent = Intent(context, LocationSimulationService::class.java)
-            .setAction(LocationSimulationService.ACTION_APP_FOREGROUND)
-            .putExtra(LocationSimulationService.EXTRA_PACKAGE_NAME, pkg)
+                val serviceIntent = Intent(context, LocationSimulationService::class.java)
+                    .setAction(LocationSimulationService.ACTION_APP_FOREGROUND)
+                    .putExtra(LocationSimulationService.EXTRA_PACKAGE_NAME, pkg)
 
-        runCatching {
-            ContextCompat.startForegroundService(context, serviceIntent)
-        }.onFailure { fgsError ->
-            runCatching {
-                context.startService(serviceIntent)
-            }.onFailure { bgError ->
-                Log.w("AtlasMockFgReceiver", "Failed to start LocationSimulationService for $pkg (fgs=$fgsError, bg=$bgError)")
+                runCatching {
+                    ContextCompat.startForegroundService(context, serviceIntent)
+                }.onFailure { fgsError ->
+                    runCatching {
+                        context.startService(serviceIntent)
+                    }.onFailure { bgError ->
+                        Log.w("AtlasMockFgReceiver", "Failed to start LocationSimulationService for $pkg (fgs=$fgsError, bg=$bgError)")
+                    }
+                }
+            }
+            ForegroundAppHook.ACTION_BACKGROUND_APP -> {
+                LocationSimulationService.dispatchBackgroundIfRunning(pkg)
+            }
+            ForegroundAppHook.ACTION_APP_DIED -> {
+                LocationSimulationService.dispatchAppDiedIfRunning(pkg)
             }
         }
     }

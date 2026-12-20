@@ -4,14 +4,21 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.res.Configuration
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import dev.aclaniakea.atlasmock.MainActivity
 import dev.aclaniakea.atlasmock.data.LocalRepository
+import dev.aclaniakea.atlasmock.hook.ForegroundAppHook
 import dev.aclaniakea.atlasmock.hook.SlotMode
 import dev.aclaniakea.atlasmock.map.TerrainElevation
 import dev.aclaniakea.atlasmock.model.AppMockMode
@@ -90,11 +97,26 @@ class LocationSimulationService : Service() {
     // Shared overlay controller attached to either GLOBAL_TARGET ("") or a packageName
     private var overlay: RouteOverlayController? = null
     @Volatile private var overlayTargetKey: String? = null
+    @Volatile private var overlayAutoManaged = false
+    private var pendingAutoHideJob: Job? = null
+
+    private val foregroundEventReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            val pkg = intent?.getStringExtra(ForegroundAppHook.EXTRA_PACKAGE_NAME)?.trim().orEmpty()
+            if (pkg.isEmpty() || pkg == packageName) return
+            when (intent?.action) {
+                ForegroundAppHook.ACTION_FOREGROUND_APP -> handleAppForeground(pkg)
+                ForegroundAppHook.ACTION_BACKGROUND_APP -> handleAppBackground(pkg)
+                ForegroundAppHook.ACTION_APP_DIED -> handleAppDied(pkg)
+            }
+        }
+    }
 
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(
             NotificationChannel(
@@ -103,6 +125,12 @@ class LocationSimulationService : Service() {
                 NotificationManager.IMPORTANCE_LOW,
             ),
         )
+        val filter = IntentFilter().apply {
+            addAction(ForegroundAppHook.ACTION_FOREGROUND_APP)
+            addAction(ForegroundAppHook.ACTION_BACKGROUND_APP)
+            addAction(ForegroundAppHook.ACTION_APP_DIED)
+        }
+        ContextCompat.registerReceiver(this, foregroundEventReceiver, filter, ContextCompat.RECEIVER_EXPORTED)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -146,6 +174,14 @@ class LocationSimulationService : Service() {
             ACTION_APP_FOREGROUND -> {
                 val pkg = intent.getStringExtra(EXTRA_PACKAGE_NAME)?.trim().orEmpty()
                 if (pkg.isNotEmpty()) handleAppForeground(pkg, startId)
+            }
+            ACTION_APP_BACKGROUND -> {
+                val pkg = intent.getStringExtra(EXTRA_PACKAGE_NAME)?.trim().orEmpty()
+                if (pkg.isNotEmpty()) handleAppBackground(pkg, startId)
+            }
+            ACTION_APP_DIED -> {
+                val pkg = intent.getStringExtra(EXTRA_PACKAGE_NAME)?.trim().orEmpty()
+                if (pkg.isNotEmpty()) handleAppDied(pkg, startId)
             }
             ACTION_APP_OVERLAY_SHOW -> {
                 val pkg = intent.getStringExtra(EXTRA_PACKAGE_NAME)?.trim().orEmpty()
@@ -676,14 +712,47 @@ class LocationSimulationService : Service() {
     }
 
     private fun handleAppForeground(packageName: String, startId: Int? = null) {
-        if (overlayTargetKey == packageName && overlay?.isShowing == true) return
+        pendingAutoHideJob?.cancel()
+        pendingAutoHideJob = null
+        if (overlayTargetKey == packageName && overlay?.isShowing == true) {
+            overlayAutoManaged = true
+            return
+        }
         val rule = repository.appRule(packageName)
         if (rule == null || !rule.enabled || !rule.popupOnOpen) {
             stopSelfIfIdle(startId)
             return
         }
         hydrateAppSessionsIfEmpty()
-        if (!showOverlayForApp(packageName, rule)) {
+        if (!showOverlayForApp(packageName, rule, autoManaged = true)) {
+            stopSelfIfIdle(startId)
+        }
+    }
+
+    private fun handleAppBackground(packageName: String, startId: Int? = null) {
+        if (overlayTargetKey != packageName || !overlayAutoManaged) {
+            stopSelfIfIdle(startId)
+            return
+        }
+        pendingAutoHideJob?.cancel()
+        pendingAutoHideJob = scope.launch(Dispatchers.Main) {
+            delay(250L)
+            if (overlayTargetKey == packageName && overlayAutoManaged) {
+                dismissOverlay()
+                stopSelfIfIdle()
+            }
+        }
+    }
+
+    private fun handleAppDied(packageName: String, startId: Int? = null) {
+        if (overlayTargetKey == packageName) {
+            pendingAutoHideJob?.cancel()
+            pendingAutoHideJob = null
+            dismissOverlay()
+        }
+        if (appSessions.containsKey(packageName)) {
+            stopAppSession(packageName)
+        } else {
             stopSelfIfIdle(startId)
         }
     }
@@ -691,10 +760,11 @@ class LocationSimulationService : Service() {
     private fun handleAppOverlayShow(packageName: String) {
         val rule = repository.appRule(packageName) ?: return
         hydrateAppSessionsIfEmpty()
-        showOverlayForApp(packageName, rule)
+        showOverlayForApp(packageName, rule, autoManaged = false)
     }
 
-    private fun showOverlayForApp(packageName: String, rule: AppMockRule): Boolean {
+    private fun showOverlayForApp(packageName: String, rule: AppMockRule, autoManaged: Boolean = false): Boolean {
+        val createdFixed = !appSessions.containsKey(packageName) && rule.mode == AppMockMode.FIXED
         val session = appSessions[packageName] ?: run {
             val baseProfile = readBaseProfileFromPrefs()
             val resolved = rule.resolveProfile(baseProfile)
@@ -730,11 +800,15 @@ class LocationSimulationService : Service() {
             return false
         }
         overlayTargetKey = packageName
+        overlayAutoManaged = autoManaged
         SimulationRuntime.overlayTargetKey.value = packageName
         overlay = controller
         controller.setState(overlayState)
         updateAppOverlayTelemetry(session)
         publishAppStates()
+        if (createdFixed) {
+            pushAllSlotsToRoot()
+        }
         return true
     }
 
@@ -1323,6 +1397,9 @@ class LocationSimulationService : Service() {
     }
 
     private fun dismissOverlay() {
+        pendingAutoHideJob?.cancel()
+        pendingAutoHideJob = null
+        overlayAutoManaged = false
         overlay?.dismiss()
         overlay = null
         overlayTargetKey = null
@@ -1377,6 +1454,8 @@ class LocationSimulationService : Service() {
     private fun localized(chinese: String, english: String) = AppLanguageResolver.text(this, chinese, english)
 
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
+        runCatching { unregisterReceiver(foregroundEventReceiver) }
         dismissOverlay()
         wakeLock?.let { if (it.isHeld) it.release() }
         globalJob?.cancel()
@@ -1405,6 +1484,8 @@ class LocationSimulationService : Service() {
         const val ACTION_OVERLAY_HIDE = "dev.aclaniakea.atlasmock.OVERLAY_HIDE"
         const val ACTION_SYNC_APP_RULES = "dev.aclaniakea.atlasmock.SYNC_APP_RULES"
         const val ACTION_APP_FOREGROUND = "dev.aclaniakea.atlasmock.APP_FOREGROUND"
+        const val ACTION_APP_BACKGROUND = "dev.aclaniakea.atlasmock.APP_BACKGROUND"
+        const val ACTION_APP_DIED = "dev.aclaniakea.atlasmock.APP_DIED"
         const val ACTION_APP_OVERLAY_SHOW = "dev.aclaniakea.atlasmock.APP_OVERLAY_SHOW"
         const val ACTION_APP_STOP = "dev.aclaniakea.atlasmock.APP_STOP"
 
@@ -1435,6 +1516,35 @@ class LocationSimulationService : Service() {
 
         private const val CHANNEL_ID = "atlas_mock_running"
         private const val NOTIFICATION_ID = 2207
+
+        @Volatile private var activeInstance: LocationSimulationService? = null
+        private val mainHandler = Handler(Looper.getMainLooper())
+
+        fun isRunning(): Boolean = activeInstance != null
+
+        fun dispatchForegroundIfRunning(packageName: String): Boolean {
+            val instance = activeInstance ?: return false
+            mainHandler.post {
+                if (activeInstance === instance) instance.handleAppForeground(packageName)
+            }
+            return true
+        }
+
+        fun dispatchBackgroundIfRunning(packageName: String): Boolean {
+            val instance = activeInstance ?: return false
+            mainHandler.post {
+                if (activeInstance === instance) instance.handleAppBackground(packageName)
+            }
+            return true
+        }
+
+        fun dispatchAppDiedIfRunning(packageName: String): Boolean {
+            val instance = activeInstance ?: return false
+            mainHandler.post {
+                if (activeInstance === instance) instance.handleAppDied(packageName)
+            }
+            return true
+        }
     }
 }
 
