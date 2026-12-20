@@ -145,7 +145,7 @@ class LocationSimulationService : Service() {
             ACTION_SYNC_APP_RULES -> syncRulesFromRepository()
             ACTION_APP_FOREGROUND -> {
                 val pkg = intent.getStringExtra(EXTRA_PACKAGE_NAME)?.trim().orEmpty()
-                if (pkg.isNotEmpty()) handleAppForeground(pkg)
+                if (pkg.isNotEmpty()) handleAppForeground(pkg, startId)
             }
             ACTION_APP_OVERLAY_SHOW -> {
                 val pkg = intent.getStringExtra(EXTRA_PACKAGE_NAME)?.trim().orEmpty()
@@ -636,18 +636,65 @@ class LocationSimulationService : Service() {
         }
     }
 
-    private fun handleAppForeground(packageName: String) {
-        val rule = repository.appRule(packageName) ?: return
-        if (!rule.enabled || !rule.popupOnOpen) return
-        showOverlayForApp(packageName, rule)
+    private fun hydrateAppSessionsIfEmpty() {
+        if (appSessions.isNotEmpty()) return
+        val baseProfile = readBaseProfileFromPrefs()
+        repository.appRules().filter { it.enabled }.forEach { rule ->
+            val resolved = rule.resolveProfile(baseProfile)
+            val session = when (rule.mode) {
+                AppMockMode.BYPASS -> AppSession(
+                    rule = rule,
+                    profile = resolved,
+                    state = AppSessionState.BYPASS,
+                    currentPoint = null,
+                )
+                AppMockMode.FIXED -> {
+                    val point = rule.fixedPoint ?: return@forEach
+                    AppSession(
+                        rule = rule,
+                        profile = resolved.copy(point = point, speedMetersPerSecond = 0.0),
+                        state = AppSessionState.FIXED,
+                        currentPoint = point,
+                    )
+                }
+                AppMockMode.ROUTE -> {
+                    if (rule.routePoints.size < 2) return@forEach
+                    AppSession(
+                        rule = rule,
+                        profile = resolved,
+                        state = AppSessionState.READY,
+                        routePoints = rule.routePoints,
+                        routeAltitudes = List(rule.routePoints.size) { resolved.altitudeMeters },
+                        routePaused = true,
+                        routePrepared = false,
+                        currentPoint = rule.routePoints.first(),
+                    )
+                }
+            }
+            appSessions.putIfAbsent(rule.packageName, session)
+        }
+    }
+
+    private fun handleAppForeground(packageName: String, startId: Int? = null) {
+        if (overlayTargetKey == packageName && overlay?.isShowing == true) return
+        val rule = repository.appRule(packageName)
+        if (rule == null || !rule.enabled || !rule.popupOnOpen) {
+            stopSelfIfIdle(startId)
+            return
+        }
+        hydrateAppSessionsIfEmpty()
+        if (!showOverlayForApp(packageName, rule)) {
+            stopSelfIfIdle(startId)
+        }
     }
 
     private fun handleAppOverlayShow(packageName: String) {
         val rule = repository.appRule(packageName) ?: return
+        hydrateAppSessionsIfEmpty()
         showOverlayForApp(packageName, rule)
     }
 
-    private fun showOverlayForApp(packageName: String, rule: AppMockRule) {
+    private fun showOverlayForApp(packageName: String, rule: AppMockRule): Boolean {
         val session = appSessions[packageName] ?: run {
             val baseProfile = readBaseProfileFromPrefs()
             val resolved = rule.resolveProfile(baseProfile)
@@ -672,15 +719,23 @@ class LocationSimulationService : Service() {
         }
         val overlayState = session.state.toOverlayState()
         dismissOverlay()
+        val controller = RouteOverlayController(this, appOverlayCallbacks(packageName))
+        val shown = controller.show(
+            mode = mode,
+            title = rule.appLabel,
+            startCollapsed = preferences.getBoolean("overlay_start_collapsed", true),
+        )
+        if (!shown) {
+            publishAppStates()
+            return false
+        }
         overlayTargetKey = packageName
         SimulationRuntime.overlayTargetKey.value = packageName
-        overlay = RouteOverlayController(this, appOverlayCallbacks(packageName)).also { controller ->
-            if (controller.show(mode = mode, title = rule.appLabel, startCollapsed = preferences.getBoolean("overlay_start_collapsed", true))) {
-                controller.setState(overlayState)
-                updateAppOverlayTelemetry(session)
-            }
-        }
+        overlay = controller
+        controller.setState(overlayState)
+        updateAppOverlayTelemetry(session)
         publishAppStates()
+        return true
     }
 
     private fun appOverlayCallbacks(packageName: String) = object : RouteOverlayController.Callbacks {
@@ -1135,9 +1190,7 @@ class LocationSimulationService : Service() {
 
     private fun showOverlayForGlobal() {
         dismissOverlay()
-        overlayTargetKey = GLOBAL_TARGET
-        SimulationRuntime.overlayTargetKey.value = GLOBAL_TARGET
-        overlay = RouteOverlayController(this, object : RouteOverlayController.Callbacks {
+        val controller = RouteOverlayController(this, object : RouteOverlayController.Callbacks {
             override fun onPrepare() {
                 if (globalJob?.isActive == true) return
                 val profile = globalRouteProfile ?: return
@@ -1227,20 +1280,22 @@ class LocationSimulationService : Service() {
                 globalRouteSpeedMultiplier = (globalRouteSpeedMultiplier * multiplier).coerceIn(0.2, 8.0)
                 updateGlobalOverlayTelemetry()
             }
-        }).also { controller ->
-            val title = localized("全局路线", "Global route")
-            if (controller.show(RouteOverlayController.OverlayMode.ROUTE, title, preferences.getBoolean("overlay_start_collapsed", true))) {
-                controller.setState(
-                    when {
-                        globalRouteAtEnd -> RouteOverlayController.State.FINISHED
-                        globalJob?.isActive != true && globalRoutePrepared -> RouteOverlayController.State.PREPARED
-                        globalJob?.isActive != true -> RouteOverlayController.State.READY
-                        globalRoutePaused -> RouteOverlayController.State.PAUSED
-                        else -> RouteOverlayController.State.RUNNING
-                    },
-                )
-                updateGlobalOverlayTelemetry()
-            }
+        })
+        val title = localized("全局路线", "Global route")
+        if (controller.show(RouteOverlayController.OverlayMode.ROUTE, title, preferences.getBoolean("overlay_start_collapsed", true))) {
+            overlayTargetKey = GLOBAL_TARGET
+            SimulationRuntime.overlayTargetKey.value = GLOBAL_TARGET
+            overlay = controller
+            controller.setState(
+                when {
+                    globalRouteAtEnd -> RouteOverlayController.State.FINISHED
+                    globalJob?.isActive != true && globalRoutePrepared -> RouteOverlayController.State.PREPARED
+                    globalJob?.isActive != true -> RouteOverlayController.State.READY
+                    globalRoutePaused -> RouteOverlayController.State.PAUSED
+                    else -> RouteOverlayController.State.RUNNING
+                },
+            )
+            updateGlobalOverlayTelemetry()
         }
     }
 
@@ -1297,7 +1352,7 @@ class LocationSimulationService : Service() {
                 it.state == AppSessionState.PAUSED ||
                 it.state == AppSessionState.BYPASS
         }
-        val hasOverlay = overlay != null
+        val hasOverlay = overlay?.isShowing == true
         if (!hasGlobal && !hasApps && !hasOverlay) {
             stopForeground(STOP_FOREGROUND_REMOVE)
             if (startId != null) stopSelf(startId) else stopSelf()

@@ -3,6 +3,7 @@ package dev.aclaniakea.atlasmock.service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import androidx.core.content.ContextCompat
 import dev.aclaniakea.atlasmock.data.LocalRepository
 import dev.aclaniakea.atlasmock.hook.ForegroundAppHook
@@ -24,8 +25,12 @@ class ForegroundAppReceiver : BroadcastReceiver() {
 
         runCatching {
             ContextCompat.startForegroundService(context, serviceIntent)
-        }.onFailure {
-            runCatching { context.startService(serviceIntent) }
+        }.onFailure { fgsError ->
+            runCatching {
+                context.startService(serviceIntent)
+            }.onFailure { bgError ->
+                Log.w("AtlasMockFgReceiver", "Failed to start LocationSimulationService for $pkg (fgs=$fgsError, bg=$bgError)")
+            }
         }
     }
 }

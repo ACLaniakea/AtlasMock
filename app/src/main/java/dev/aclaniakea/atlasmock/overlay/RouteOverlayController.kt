@@ -13,6 +13,7 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.provider.Settings
 import android.text.TextUtils
+import android.util.Log
 import android.view.Gravity
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
@@ -80,6 +81,8 @@ class RouteOverlayController(
     private var palette = OverlayPalette.resolve(context)
     private val themeUpdates = mutableListOf<() -> Unit>()
 
+    val isShowing: Boolean get() = root != null
+
     private val themeListener = SharedPreferences.OnSharedPreferenceChangeListener { _, key ->
         if (key == "theme_mode" || key == "monet_enabled") root?.post { refreshTheme() }
     }
@@ -103,7 +106,10 @@ class RouteOverlayController(
             }
             return true
         }
-        if (!Settings.canDrawOverlays(context)) return false
+        if (!Settings.canDrawOverlays(context)) {
+            Log.w("AtlasMockOverlay", "Cannot show overlay: SYSTEM_ALERT_WINDOW not granted")
+            return false
+        }
         collapsed = startCollapsed
         themeUpdates.clear()
         palette = OverlayPalette.resolve(context)
@@ -147,6 +153,8 @@ class RouteOverlayController(
             setState(currentState)
             container.post { keepInsideScreen(container, params) }
             true
+        }.onFailure { error ->
+            Log.w("AtlasMockOverlay", "Failed to add overlay window", error)
         }.getOrDefault(false)
     }
 
